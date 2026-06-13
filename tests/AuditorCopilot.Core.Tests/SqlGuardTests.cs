@@ -1,0 +1,128 @@
+using AuditorCopilot.Core.Models;
+using AuditorCopilot.Infrastructure.DuckDb;
+
+namespace AuditorCopilot.Core.Tests;
+
+public sealed class SqlGuardTests
+{
+    readonly SqlGuard _guard;
+    readonly string _root;
+
+    public SqlGuardTests()
+    {
+        _root = Path.Combine(Path.GetTempPath(), "ac_test_root_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(_root);
+        _guard = new SqlGuard(_root, 100_000);
+    }
+
+    // ── Happy paths ──
+
+    [Fact]
+    public void AcceptsPlainSelect()
+    {
+        var sql = "SELECT * FROM selected_range";
+        var result = _guard.Guard(sql);
+        Assert.Contains("SELECT", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AcceptsWithSelect()
+    {
+        var sql = "WITH t AS (SELECT 1 AS x) SELECT * FROM t";
+        var result = _guard.Guard(sql);
+        Assert.NotNull(result);
+    }
+
+    [Fact]
+    public void AcceptsReadCsvAutoUnderRoot()
+    {
+        var file = Path.Combine(_root, "data.csv");
+        File.WriteAllText(file, "a,b\n1,2");
+        var sql = $"SELECT * FROM read_csv_auto('{file}')";
+        var result = _guard.Guard(sql);
+        Assert.NotNull(result);
+    }
+
+    [Fact]
+    public void AppendsLimitWhenMissing()
+    {
+        var sql = "SELECT * FROM selected_range";
+        var result = _guard.Guard(sql);
+        Assert.Contains("LIMIT", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void LowersOversizedLimit()
+    {
+        var sql = "SELECT * FROM selected_range LIMIT 999999";
+        var result = _guard.Guard(sql);
+        Assert.Contains("100000", result);
+        Assert.DoesNotContain("999999", result);
+    }
+
+    [Fact]
+    public void PreservesSmallLimit()
+    {
+        var sql = "SELECT * FROM selected_range LIMIT 10";
+        var result = _guard.Guard(sql);
+        Assert.Contains("LIMIT 10", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ── DML/DDL rejection ──
+
+    [Theory]
+    [InlineData("INSERT INTO t VALUES (1)")]
+    [InlineData("UPDATE t SET a=1")]
+    [InlineData("DELETE FROM t")]
+    [InlineData("DROP TABLE t")]
+    [InlineData("CREATE TABLE t (a INT)")]
+    [InlineData("ALTER TABLE t ADD COLUMN x INT")]
+    [InlineData("TRUNCATE TABLE t")]
+    public void RejectsDml(string sql) =>
+        Assert.Throws<SqlGuardException>(() => _guard.Guard(sql));
+
+    // ── DuckDB-specific danger keywords ──
+
+    [Theory]
+    [InlineData("ATTACH 'foo.db'")]
+    [InlineData("INSTALL httpfs")]
+    [InlineData("LOAD httpfs")]
+    [InlineData("COPY t FROM 'f.csv'")]
+    [InlineData("PRAGMA database_list")]
+    [InlineData("SET threads=1")]
+    public void RejectsDangerousKeywords(string sql) =>
+        Assert.Throws<SqlGuardException>(() => _guard.Guard(sql));
+
+    // ── Multiple statements ──
+
+    [Fact]
+    public void RejectsMultiStatement() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT 1; SELECT 2"));
+
+    // ── Path validation ──
+
+    [Fact]
+    public void RejectsPathOutsideRoot() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT * FROM read_csv_auto('/etc/passwd')"));
+
+    [Fact]
+    public void RejectsTraversal() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard($"SELECT * FROM read_csv_auto('{_root}/../outside.csv')"));
+
+    [Fact]
+    public void RejectsUncPathOutsideRoot() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT * FROM read_csv_auto('\\\\server\\share\\file.csv')"));
+
+    [Fact]
+    public void OutputSqlIsGuardedSql()
+    {
+        var sql = "SELECT 1 AS x FROM selected_range";
+        var result = _guard.Guard(sql);
+        // The returned SQL is what gets executed — must include the LIMIT enforcement
+        Assert.Contains("LIMIT", result, StringComparison.OrdinalIgnoreCase);
+    }
+}

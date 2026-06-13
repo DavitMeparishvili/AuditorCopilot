@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore
+        run: dotnet restore AuditorCopilot.sln
+
+      - name: Build
+        run: dotnet build AuditorCopilot.sln --configuration Release --no-restore
+
+      # Golden-drift gate: any change that breaks a fixture assertion fails the build.
+      - name: Test (dotnet) — golden-drift gate
+        run: dotnet test AuditorCopilot.sln --configuration Release --no-build --logger "console;verbosity=normal"
+
+      # Add-in tests only run once the scaffold exists (T-151).
+      - name: Test (npm / addin)
+        if: hashFiles('src/addin/package.json') != ''
+        run: |
+          cd src/addin
+          npm ci
+          npm test -- --watchAll=false
+
+  # Manual-only job: runs one live Anthropic call to prove end-to-end integration.
+  # Trigger via: gh workflow run ci.yml  (or the GitHub Actions "Run workflow" button).
+  # Requires ANTHROPIC_API_KEY to be set as a repository secret.
+  live-smoke:
+    name: Live provider smoke test
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore
+        run: dotnet restore AuditorCopilot.sln
+
+      - name: Build
+        run: dotnet build AuditorCopilot.sln --configuration Release --no-restore
+
+      - name: Live smoke test
+        env:
+          AUDITORCOPILOT_LLM_APIKEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          dotnet test AuditorCopilot.sln --configuration Release --no-build \
+            --filter "Category=LiveSmoke" \
+            --logger "console;verbosity=normal"

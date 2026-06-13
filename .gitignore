@@ -1,0 +1,34 @@
+# Build output
+bin/
+obj/
+out/
+
+# Generated demo workbook (regenerate with: dotnet run --project tools/make-golden-workbook)
+tests/fixtures/golden/demo.xlsx
+
+# .NET user secrets and local config
+appsettings.local.json
+secrets.json
+
+# AuditorCopilot runtime data
+%LOCALAPPDATA%/AuditorCopilot/
+*.audit.db
+session.json
+
+# Node / addin
+node_modules/
+src/addin/dist/
+src/addin/.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# VS / Rider / Claude Code
+.vs/
+.idea/
+.claude/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates

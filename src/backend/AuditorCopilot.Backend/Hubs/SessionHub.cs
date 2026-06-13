@@ -1,0 +1,19 @@
+using Microsoft.AspNetCore.SignalR;
+
+namespace AuditorCopilot.Backend.Hubs;
+
+public sealed class SessionHub : Hub
+{
+    public override Task OnConnectedAsync() => base.OnConnectedAsync();
+}
+
+public static class SessionHubEvents
+{
+    public const string RunStarted = "runStarted";
+    public const string RunStatus = "runStatus";
+    public const string TokenStream = "tokenStream";
+    public const string ProposalsReady = "proposalsReady";
+    public const string RunCompleted = "runCompleted";
+    public const string RunFailed = "runFailed";
+    public const string LockChanged = "lockChanged";
+}

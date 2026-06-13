@@ -1,0 +1,195 @@
+using System.Text.Json;
+using Anthropic;
+using AuditorCopilot.Backend.Hubs;
+using AuditorCopilot.Backend.Services;
+using AuditorCopilot.Core.Agent;
+using AuditorCopilot.Core.Models;
+using AuditorCopilot.Infrastructure.Audit;
+using AuditorCopilot.Infrastructure.DuckDb;
+using AuditorCopilot.Infrastructure.Llm;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.Extensions.Options;
+
+namespace AuditorCopilot.Backend.Api;
+
+[ApiController]
+[Route("api/audit")]
+public sealed class AuditController(
+    RunLockService runLock,
+    AgentRunner agentRunner,
+    AuditStore auditStore,
+    DuckDbConnectionFactory duckFactory,
+    SelectionLoader selectionLoader,
+    SqlGuard sqlGuard,
+    IHubContext<SessionHub> hub,
+    IOptions<LlmOptions> llmOptions,
+    ILogger<AuditController> logger) : ControllerBase
+{
+    [HttpPost("chat")]
+    public async Task<IActionResult> Chat([FromBody] ChatRequest req)
+    {
+        if (req.Selection == null || string.IsNullOrWhiteSpace(req.Prompt))
+            return BadRequest(Error("VALIDATION", "prompt and selection are required"));
+
+        var runId = Guid.NewGuid().ToString();
+
+        if (!runLock.TryAcquire(runId, out var cts))
+        {
+            var (_, activeId) = runLock.GetState();
+            return Conflict(Error("AGENT_BUSY", "Another run is active", new { active_run_id = activeId }));
+        }
+
+        // Log run_started
+        var userId = Environment.UserName;
+        auditStore.Append(new AuditEntry
+        {
+            UserId = userId,
+            RunId = runId,
+            EntryType = "run_started",
+            ModelUsed = llmOptions.Value.ModelId,
+        });
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = true, activeRunId = runId }, cts.Token);
+                await hub.Clients.All.SendAsync(SessionHubEvents.RunStarted, new { runId }, cts.Token);
+
+                // Create per-run DuckDB connection and load selection
+                using var conn = duckFactory.CreateRunConnection();
+                var schema = selectionLoader.Load(conn, req.Selection);
+
+                var result = await agentRunner.RunAsync(
+                    runId,
+                    req.Prompt,
+                    schema,
+                    llmOptions.Value.ModelId,
+                    onStatus: async (step, msg, ct) =>
+                        await hub.Clients.All.SendAsync(SessionHubEvents.RunStatus,
+                            new { runId, step, message = msg }, ct),
+                    onToken: async (delta, ct) =>
+                        await hub.Clients.All.SendAsync(SessionHubEvents.TokenStream,
+                            new { runId, delta }, ct),
+                    cts.Token);
+
+                // Log terminal
+                auditStore.Append(new AuditEntry
+                {
+                    UserId = userId,
+                    RunId = runId,
+                    EntryType = "run_terminal",
+                    Status = result.Status.ToString(),
+                    SystemPromptHash = result.SystemPromptHash,
+                    ToolCallsJson = JsonSerializer.Serialize(result.Trace.Take(50)), // truncated
+                    PromptTokens = result.TotalUsage.PromptTokens,
+                    CompletionTokens = result.TotalUsage.CompletionTokens,
+                    EstCostUsd = result.TotalUsage.EstimatedCostUsd.ToString("F6"),
+                    ModelUsed = llmOptions.Value.ModelId,
+                });
+
+                if (result.Status == RunStatus.ProposalsReady && result.Proposals != null)
+                {
+                    foreach (var p in result.Proposals)
+                    {
+                        auditStore.Append(new AuditEntry
+                        {
+                            UserId = userId,
+                            RunId = runId,
+                            EntryType = "proposal_emitted",
+                            ProposalId = p.ProposalId,
+                            Action = p.Action,
+                            TargetJson = JsonSerializer.Serialize(p.Target),
+                            OldValue = p.OldValue,
+                            NewValue = p.NewValue,
+                            Reasoning = p.Reasoning,
+                            CitationsJson = JsonSerializer.Serialize(p.Citations),
+                            ModelUsed = llmOptions.Value.ModelId,
+                        });
+                    }
+
+                    await hub.Clients.All.SendAsync(SessionHubEvents.ProposalsReady,
+                        new { runId, proposals = result.Proposals }, cts.Token);
+                    await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                        new { runId, terminalState = result.Status.ToString(), usage = result.TotalUsage }, cts.Token);
+                }
+                else if (result.Status == RunStatus.FailedLlmUnreachable)
+                {
+                    await hub.Clients.All.SendAsync(SessionHubEvents.RunFailed,
+                        new { runId, code = "LLM_UNREACHABLE", message = result.Message }, cts.Token);
+                }
+                else
+                {
+                    await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                        new { runId, terminalState = result.Status.ToString(), message = result.Message, usage = result.TotalUsage }, cts.Token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                    new { runId, terminalState = "Cancelled" });
+            }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Run {RunId} failed with unexpected exception", runId);
+                await hub.Clients.All.SendAsync(SessionHubEvents.RunFailed,
+                    new { runId, code = "INTERNAL", message = "Internal error" });
+            }
+            finally
+            {
+                runLock.Release(runId);
+                await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = false, activeRunId = (string?)null });
+            }
+        }, CancellationToken.None);
+
+        return Accepted(new { run_id = runId });
+    }
+
+    [HttpPost("commit")]
+    public IActionResult Commit([FromBody] CommitRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.ProposalId) || string.IsNullOrWhiteSpace(req.Decision))
+            return BadRequest(Error("VALIDATION", "proposal_id and decision are required"));
+
+        if (req.Decision == "approved" && string.IsNullOrWhiteSpace(req.WrittenValue))
+            return BadRequest(Error("VALIDATION", "written_value is required when decision is 'approved'"));
+
+        var entry = auditStore.Append(new AuditEntry
+        {
+            UserId = Environment.UserName,
+            RunId = req.RunId ?? "",
+            EntryType = "decision",
+            ProposalId = req.ProposalId,
+            Status = req.Decision,
+            NewValue = req.WrittenValue,
+        });
+
+        return Ok(new { logged = true, seq = entry.Seq });
+    }
+
+    [HttpPost("runs/{runId}/cancel")]
+    public IActionResult Cancel(string runId)
+    {
+        if (!runLock.TryCancel(runId))
+            return NotFound(Error("NOT_FOUND", "No active run with that id"));
+        return Accepted();
+    }
+
+    static object Error(string code, string message, object? extra = null) =>
+        new { error = new { code, message } };
+}
+
+public sealed class ChatRequest
+{
+    public string Prompt { get; set; } = "";
+    public SelectionData? Selection { get; set; }
+}
+
+public sealed class CommitRequest
+{
+    public string? RunId { get; set; }
+    public string ProposalId { get; set; } = "";
+    public string Decision { get; set; } = "";
+    public string? WrittenValue { get; set; }
+}

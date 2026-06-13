@@ -1,0 +1,8 @@
+# Normalize line endings to LF in the repo; git checks out with native endings.
+* text=auto eol=lf
+
+# Binaries — do not touch line endings
+*.xlsx binary
+*.db   binary
+*.png  binary
+*.ico  binary

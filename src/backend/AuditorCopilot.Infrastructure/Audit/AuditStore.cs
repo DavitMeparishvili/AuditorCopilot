@@ -1,0 +1,205 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace AuditorCopilot.Infrastructure.Audit;
+
+public sealed class AuditStore : IDisposable
+{
+    readonly SqliteConnection _conn;
+    readonly ILogger<AuditStore> _logger;
+    readonly object _lock = new();
+
+    public AuditStore(IOptions<AuditOptions> options, ILogger<AuditStore> logger)
+    {
+        _logger = logger;
+        var path = Environment.ExpandEnvironmentVariables(options.Value.DbPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        _conn = new SqliteConnection($"Data Source={path};Pooling=False");
+        _conn.Open();
+        Initialize();
+    }
+
+    void Initialize()
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = """
+            CREATE TABLE IF NOT EXISTS audit_log (
+              seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts_utc             TEXT NOT NULL,
+              user_id            TEXT NOT NULL,
+              run_id             TEXT NOT NULL,
+              entry_type         TEXT NOT NULL,
+              proposal_id        TEXT,
+              action             TEXT,
+              target_json        TEXT,
+              old_value          TEXT,
+              new_value          TEXT,
+              reasoning          TEXT,
+              citations_json     TEXT,
+              sql_executed       TEXT,
+              model_used         TEXT,
+              system_prompt_hash TEXT,
+              tool_calls_json    TEXT,
+              status             TEXT,
+              prompt_tokens      INTEGER,
+              completion_tokens  INTEGER,
+              est_cost_usd       TEXT,
+              prev_hash          TEXT NOT NULL,
+              hash               TEXT NOT NULL
+            );
+
+            CREATE TRIGGER IF NOT EXISTS trg_no_update
+              BEFORE UPDATE ON audit_log
+              BEGIN SELECT RAISE(ABORT, 'audit_log is append-only: UPDATE denied'); END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_no_delete
+              BEFORE DELETE ON audit_log
+              BEGIN SELECT RAISE(ABORT, 'audit_log is append-only: DELETE denied'); END;
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
+    public AuditEntry Append(AuditEntry entry)
+    {
+        lock (_lock)
+        {
+            var prevHash = GetLastHash();
+            entry.TsUtc = DateTime.UtcNow.ToString("o");
+            entry.PrevHash = prevHash;
+            entry.Hash = ComputeHash(prevHash, entry);
+
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = """
+                INSERT INTO audit_log
+                  (ts_utc, user_id, run_id, entry_type, proposal_id, action, target_json,
+                   old_value, new_value, reasoning, citations_json, sql_executed, model_used,
+                   system_prompt_hash, tool_calls_json, status, prompt_tokens, completion_tokens,
+                   est_cost_usd, prev_hash, hash)
+                VALUES
+                  (@ts, @uid, @rid, @et, @pid, @act, @tj,
+                   @ov, @nv, @re, @cj, @sql, @mod,
+                   @sph, @tcj, @st, @pt, @ct,
+                   @ec, @ph, @h)
+                RETURNING seq;
+                """;
+
+            AddParam(cmd, "@ts", entry.TsUtc);
+            AddParam(cmd, "@uid", entry.UserId);
+            AddParam(cmd, "@rid", entry.RunId);
+            AddParam(cmd, "@et", entry.EntryType);
+            AddParam(cmd, "@pid", (object?)entry.ProposalId ?? DBNull.Value);
+            AddParam(cmd, "@act", (object?)entry.Action ?? DBNull.Value);
+            AddParam(cmd, "@tj", (object?)entry.TargetJson ?? DBNull.Value);
+            AddParam(cmd, "@ov", (object?)entry.OldValue ?? DBNull.Value);
+            AddParam(cmd, "@nv", (object?)entry.NewValue ?? DBNull.Value);
+            AddParam(cmd, "@re", (object?)entry.Reasoning ?? DBNull.Value);
+            AddParam(cmd, "@cj", (object?)entry.CitationsJson ?? DBNull.Value);
+            AddParam(cmd, "@sql", (object?)entry.SqlExecuted ?? DBNull.Value);
+            AddParam(cmd, "@mod", (object?)entry.ModelUsed ?? DBNull.Value);
+            AddParam(cmd, "@sph", (object?)entry.SystemPromptHash ?? DBNull.Value);
+            AddParam(cmd, "@tcj", (object?)entry.ToolCallsJson ?? DBNull.Value);
+            AddParam(cmd, "@st", (object?)entry.Status ?? DBNull.Value);
+            AddParam(cmd, "@pt", (object?)entry.PromptTokens ?? (object)DBNull.Value);
+            AddParam(cmd, "@ct", (object?)entry.CompletionTokens ?? (object)DBNull.Value);
+            AddParam(cmd, "@ec", (object?)entry.EstCostUsd ?? DBNull.Value);
+            AddParam(cmd, "@ph", entry.PrevHash);
+            AddParam(cmd, "@h", entry.Hash);
+
+            entry.Seq = (long)cmd.ExecuteScalar()!;
+            return entry;
+        }
+    }
+
+    public bool VerifyChain()
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT * FROM audit_log ORDER BY seq";
+            using var reader = cmd.ExecuteReader();
+
+            string expectedPrevHash = new string('0', 64);
+            while (reader.Read())
+            {
+                var entry = ReadEntry(reader);
+                if (entry.PrevHash != expectedPrevHash)
+                {
+                    _logger.LogError("Chain broken at seq={Seq}: prev_hash mismatch", entry.Seq);
+                    return false;
+                }
+                var recomputed = ComputeHash(entry.PrevHash, entry);
+                if (recomputed != entry.Hash)
+                {
+                    _logger.LogError("Chain broken at seq={Seq}: hash mismatch", entry.Seq);
+                    return false;
+                }
+                expectedPrevHash = entry.Hash;
+            }
+            return true;
+        }
+    }
+
+    string GetLastHash()
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT hash FROM audit_log ORDER BY seq DESC LIMIT 1";
+        var result = cmd.ExecuteScalar();
+        return result as string ?? new string('0', 64);
+    }
+
+    static string ComputeHash(string prevHash, AuditEntry entry)
+    {
+        var payload = new SortedDictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["prev_hash"] = prevHash,
+            ["ts_utc"] = entry.TsUtc,
+            ["user_id"] = entry.UserId,
+            ["run_id"] = entry.RunId,
+            ["entry_type"] = entry.EntryType,
+            ["proposal_id"] = entry.ProposalId,
+            ["action"] = entry.Action,
+            ["target_json"] = entry.TargetJson,
+            ["old_value"] = entry.OldValue,
+            ["new_value"] = entry.NewValue,
+            ["reasoning"] = entry.Reasoning,
+            ["status"] = entry.Status,
+        };
+
+        // D11: UTF-8, keys sorted ordinal, no whitespace
+        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            WriteIndented = false,
+            PropertyNamingPolicy = null
+        });
+
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(json));
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    static AuditEntry ReadEntry(SqliteDataReader r) => new()
+    {
+        Seq = r.GetInt64(r.GetOrdinal("seq")),
+        TsUtc = r.GetString(r.GetOrdinal("ts_utc")),
+        UserId = r.GetString(r.GetOrdinal("user_id")),
+        RunId = r.GetString(r.GetOrdinal("run_id")),
+        EntryType = r.GetString(r.GetOrdinal("entry_type")),
+        ProposalId = r.IsDBNull(r.GetOrdinal("proposal_id")) ? null : r.GetString(r.GetOrdinal("proposal_id")),
+        Action = r.IsDBNull(r.GetOrdinal("action")) ? null : r.GetString(r.GetOrdinal("action")),
+        TargetJson = r.IsDBNull(r.GetOrdinal("target_json")) ? null : r.GetString(r.GetOrdinal("target_json")),
+        OldValue = r.IsDBNull(r.GetOrdinal("old_value")) ? null : r.GetString(r.GetOrdinal("old_value")),
+        NewValue = r.IsDBNull(r.GetOrdinal("new_value")) ? null : r.GetString(r.GetOrdinal("new_value")),
+        Reasoning = r.IsDBNull(r.GetOrdinal("reasoning")) ? null : r.GetString(r.GetOrdinal("reasoning")),
+        Status = r.IsDBNull(r.GetOrdinal("status")) ? null : r.GetString(r.GetOrdinal("status")),
+        PrevHash = r.GetString(r.GetOrdinal("prev_hash")),
+        Hash = r.GetString(r.GetOrdinal("hash")),
+    };
+
+    static void AddParam(SqliteCommand cmd, string name, object? value) =>
+        cmd.Parameters.AddWithValue(name, value);
+
+    public void Dispose() => _conn.Dispose();
+}

@@ -1,0 +1,6 @@
+@AuditorCopilot.Backend_HostAddress = http://localhost:5046
+
+GET {{AuditorCopilot.Backend_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

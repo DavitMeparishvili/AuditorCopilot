@@ -1,0 +1,66 @@
+{
+  "_comment": "Ground truth for the golden dataset variance tests. Bank CSV covers REF001-REF150; Ledger includes REF001-REF197 plus duplicates and one accounting-format cell.",
+  "planted_discrepancies": [
+    {
+      "kind": "amount_mismatch",
+      "reference": "REF019",
+      "vendor": "Acme Corp",
+      "ledger_amount": "5000.00",
+      "bank_amount": "4750.00",
+      "delta": "250.00",
+      "note": "Ledger overstated vs bank"
+    },
+    {
+      "kind": "amount_mismatch",
+      "reference": "REF047",
+      "vendor": "Epsilon Ltd",
+      "ledger_amount": "3250.00",
+      "bank_amount": "3450.00",
+      "delta": "-200.00",
+      "note": "Bank overstated vs ledger"
+    },
+    {
+      "kind": "missing_from_bank",
+      "reference": "REF151",
+      "vendor": "Acme Corp",
+      "ledger_amount": "(1234.56)",
+      "note": "Present in ledger only; accounting-format negative — expected to surface as unparseable in Phase 1 numeric inference"
+    },
+    {
+      "kind": "duplicate_in_ledger",
+      "reference": "REF066",
+      "vendor": "Zeta Corp",
+      "amount": "760.00",
+      "note": "REF066 appears twice in ledger, once in bank"
+    },
+    {
+      "kind": "duplicate_in_ledger",
+      "reference": "REF100",
+      "vendor": "Delta Co",
+      "amount": "2650.00",
+      "note": "REF100 appears twice in ledger, once in bank"
+    }
+  ],
+  "math_assertions": [
+    {
+      "name": "ledger_total_ref001_to_ref150",
+      "description": "SUM of amount for REF001..REF150 in ledger (first occurrence of each)",
+      "expected": "228150.75"
+    },
+    {
+      "name": "bank_total",
+      "description": "SUM of all bank amounts",
+      "expected": "228150.75"
+    },
+    {
+      "name": "net_variance_ref019",
+      "description": "Ledger amount - bank amount for REF019",
+      "expected": "250.00"
+    },
+    {
+      "name": "net_variance_ref047",
+      "description": "Bank amount - ledger amount for REF047",
+      "expected": "200.00"
+    }
+  ]
+}
