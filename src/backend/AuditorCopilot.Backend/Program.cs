@@ -13,10 +13,20 @@ const int Port = 47810;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Bind only to localhost — no public interface
-builder.WebHost.ConfigureKestrel(k =>
+// Bind only to localhost — no public interface.
+// In production installs the installer sets AUDITORCOPILOT_CERT_PATH + AUDITORCOPILOT_CERT_PASSWORD
+// so Kestrel uses the machine-generated PFX instead of the ASP.NET dev cert.
+builder.WebHost.ConfigureKestrel((ctx, k) =>
 {
-    k.ListenLocalhost(Port, o => o.UseHttps());
+    k.ListenLocalhost(Port, o =>
+    {
+        var certPath = Environment.GetEnvironmentVariable("AUDITORCOPILOT_CERT_PATH");
+        var certPass = Environment.GetEnvironmentVariable("AUDITORCOPILOT_CERT_PASSWORD") ?? "";
+        if (!string.IsNullOrEmpty(certPath) && File.Exists(certPath))
+            o.UseHttps(certPath, certPass);
+        else
+            o.UseHttps();
+    });
 });
 
 // Configuration
@@ -44,28 +54,48 @@ builder.Services.AddSingleton<SqlGuard>(sp =>
     return new SqlGuard(engOpts.RootPath, duckOpts.RowCap);
 });
 
-// LLM gateway — Anthropic
-builder.Services.AddSingleton<IAnthropicClient>(sp =>
+// EngagementFileInspector — scoped to engagement root (lists CSV columns for the agent)
+builder.Services.AddSingleton<EngagementFileInspector>(sp =>
 {
-    var apiKey = builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"]
-        ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_LLM_APIKEY")
-        ?? throw new InvalidOperationException("AUDITORCOPILOT_LLM_APIKEY is not set. Use user-secrets or env var.");
-    return new AnthropicClient(new Anthropic.Core.ClientOptions { ApiKey = apiKey });
+    var engOpts = sp.GetRequiredService<IOptions<EngagementOptions>>().Value;
+    return new EngagementFileInspector(engOpts.RootPath,
+        sp.GetRequiredService<ILogger<EngagementFileInspector>>());
 });
-builder.Services.AddSingleton<ILlmGateway, AnthropicLlmGateway>();
 
-// Tools
-builder.Services.AddSingleton<IToolHandler, ExecuteLedgerQueryTool>(sp =>
+// LLM gateway — provider selected by Llm:Provider (anthropic | gemini)
+var llmProvider = (builder.Configuration["Llm:Provider"] ?? "anthropic").Trim().ToLowerInvariant();
+if (llmProvider == "gemini")
 {
-    var conn = sp.GetRequiredService<DuckDbConnectionFactory>().CreateRunConnection();
-    return new ExecuteLedgerQueryTool(
-        conn,
-        sp.GetRequiredService<SqlGuard>(),
-        sp.GetRequiredService<IOptions<DuckOptions>>(),
-        sp.GetRequiredService<ILogger<ExecuteLedgerQueryTool>>());
-});
+    // Gemini via Google's native generateContent REST API.
+    // Key resolution order: AUDITORCOPILOT_GEMINI_APIKEY → AUDITORCOPILOT_LLM_APIKEY.
+    builder.Services.AddSingleton<ILlmGateway>(sp =>
+    {
+        var apiKey = builder.Configuration["AUDITORCOPILOT_GEMINI_APIKEY"]
+            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_GEMINI_APIKEY")
+            ?? builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"]
+            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_LLM_APIKEY")
+            ?? throw new InvalidOperationException("AUDITORCOPILOT_GEMINI_APIKEY is not set. Use user-secrets or env var.");
+        return new GeminiLlmGateway(
+            apiKey,
+            sp.GetRequiredService<IOptions<LlmOptions>>(),
+            sp.GetRequiredService<ILogger<GeminiLlmGateway>>());
+    });
+}
+else
+{
+    builder.Services.AddSingleton<IAnthropicClient>(sp =>
+    {
+        var apiKey = builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"]
+            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_LLM_APIKEY")
+            ?? throw new InvalidOperationException("AUDITORCOPILOT_LLM_APIKEY is not set. Use user-secrets or env var.");
+        return new AnthropicClient(new Anthropic.Core.ClientOptions { ApiKey = apiKey });
+    });
+    builder.Services.AddSingleton<ILlmGateway, AnthropicLlmGateway>();
+}
 
 // Agent
+// Note: ExecuteLedgerQueryTool is NOT registered in DI — it is created per-run in
+// AuditController with the run's DuckDB connection (which holds the selected_range table).
 builder.Services.AddSingleton<IProposalValidator, ProposalValidator>();
 builder.Services.AddSingleton<AgentRunner>();
 
@@ -91,8 +121,16 @@ app.UseStaticFiles(); // serves addin build output from wwwroot
 // Token injection into taskpane.html
 app.MapGet("/taskpane.html", async (HttpContext ctx, SessionTokenService ts) =>
 {
-    var html = await File.ReadAllTextAsync(
-        Path.Combine(app.Environment.WebRootPath, "taskpane.html"));
+    var webRoot = app.Environment.WebRootPath
+        ?? Path.Combine(AppContext.BaseDirectory, "wwwroot");
+    var htmlPath = Path.Combine(webRoot, "taskpane.html");
+    if (!File.Exists(htmlPath))
+    {
+        ctx.Response.StatusCode = 503;
+        await ctx.Response.WriteAsync("Add-in not built yet. Run: cd src/addin && npm run build");
+        return;
+    }
+    var html = await File.ReadAllTextAsync(htmlPath);
     var script = $"<script>window.__AC_BOOTSTRAP__={{token:\"{ts.Token}\",apiBase:\"https://localhost:{Port}\"}};</script>";
     html = html.Replace("</head>", script + "</head>", StringComparison.OrdinalIgnoreCase);
     ctx.Response.ContentType = "text/html";

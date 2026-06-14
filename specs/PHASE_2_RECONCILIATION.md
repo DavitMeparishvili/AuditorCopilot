@@ -756,7 +756,7 @@ CI: `dotnet test` + `npm test` green required; golden-math drift on multi-file J
 ### Workstream E — System prompt, integration, demo
 
 - [ ] **T-241 · M · deps: T-213, T-214** Phase 2 system prompt `agent-system-v2.md` per §4.10: registered-files block, multi-file SQL instructions, fuzzy tool instructions, tie-out note; `AgentRunner` selects v2 prompt when Phase 2 tools are registered; content hash in audit log entries.
-  *Acceptance:* live smoke (real Anthropic key + two registered files): agent writes JOIN SQL using the registered canonical paths (not a hardcoded path); agent calls `find_fuzzy_matches` when given invoice names that don't exactly match ledger names; prompt hash changes when the file changes (determinism check).
+  *Acceptance:* live smoke (real Gemini key + two registered files): agent writes JOIN SQL using the registered canonical paths (not a hardcoded path); agent calls `find_fuzzy_matches` when given invoice names that don't exactly match ledger names; prompt hash changes when the file changes (determinism check).
 
 - [ ] **T-242 · M · deps: T-213, T-232, T-241** Multi-file E2E (mocked LLM at gateway seam, real DuckDB + registry + audit log + real Excel via `demo.xlsx`): §0 demo path — register ledger + bank → prompt → N diff cards render with at least one fuzzy-confidence badge → bulk approve → all cells write + tint → N audit-log rows, chain verifies; identical re-run.
   *Acceptance:* E2E checklist passes on Windows desktop Excel; results recorded in `specs/PHASE_2_E2E_RESULTS.md`; re-run determinism asserted.

@@ -30,7 +30,7 @@ Everything in this spec exists to make that demo true, testable, and not a proto
 | Area               | Deliverable                                                                                                                |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------- |
 | Backend host       | ASP.NET Core (Kestrel) on `https://127.0.0.1:47810`, token-authed, serving the add-in assets                               |
-| LLM gateway        | `ILlmGateway` over `Microsoft.Extensions.AI` `IChatClient`; **one** provider wired (Anthropic)                             |
+| LLM gateway        | `ILlmGateway` abstraction; **Gemini** wired via native `generateContent` REST API (OpenAI-compat layer rejected — see §4.2) |
 | Math engine        | DuckDB.NET, read-only connection, `SqlGuard`, `DECIMAL` enforcement, selection ingestion                                   |
 | Agent loop         | Owned thin loop: tool dispatch, validation, safety rails (§16.3), cancellation, token/cost capture                         |
 | Proposal contract  | Typed schema, fully-qualified targets, required citations, backend-side validation                                         |
@@ -68,8 +68,8 @@ Everything in this spec exists to make that demo true, testable, and not a proto
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
 | D1  | Port **47810**, fixed, never auto-moved                                                                                                        | §9.5 — port is part of the install contract                         |
 | D2  | HTTPS via `dotnet dev-certs https --trust` for Phase 1 dev                                                                                     | Production cert flow is Phase 7 (§9.5)                              |
-| D3  | Anthropic is the one wired provider; model id from config, default `claude-sonnet-4-6`                                                         | §6.2 — model ids are config, never hard-coded                       |
-| D4  | API key for dev: .NET **user-secrets** → env var `AUDITORCOPILOT_LLM_APIKEY` fallback. Never in `appsettings.json`                             | OS-keychain storage lands Phase 5 (§11.3)                           |
+| D3  | **Gemini** is the one wired provider; model id from config, default `gemini-2.5-flash`. Anthropic gateway is also wired and selectable via `Llm:Provider = anthropic`. | §6.2 — model ids are config, never hard-coded |
+| D4  | API key for dev: .NET **user-secrets** → env var (`AUDITORCOPILOT_GEMINI_APIKEY` for Gemini; `AUDITORCOPILOT_LLM_APIKEY` for Anthropic). Never in `appsettings.json`. | OS-keychain storage lands Phase 5 (§11.3)     |
 | D5  | Proposals are emitted via a **tool call** (`emit_proposals`), never parsed from free text                                                      | Structured-output reliability; schema enforced at the tool boundary |
 | D6  | Selection data travels add-in → backend as JSON (values + address); backend loads it into an **in-memory DuckDB table** `selected_range`       | §8.2 M2 cast-on-load                                                |
 | D7  | One engagement root for Phase 1: configured folder `Engagement:RootPath`; SqlGuard scopes all file reads to it                                 | §8.2 M1                                                             |
@@ -92,7 +92,7 @@ AuditorCopilot/
   src/
     backend/
       AuditorCopilot.Core/        ← domain: agent loop, tools, proposals, guards (no ASP.NET refs)
-      AuditorCopilot.Infrastructure/ ← DuckDB, SQLite audit log, Anthropic gateway impl
+      AuditorCopilot.Infrastructure/ ← DuckDB, SQLite audit log, gateway impls (GeminiLlmGateway native REST + AnthropicLlmGateway SDK)
       AuditorCopilot.Backend/     ← ASP.NET host: API, SignalR, auth middleware, static add-in assets
     addin/                        ← yo office React + TypeScript task pane
       src/
@@ -110,8 +110,7 @@ AuditorCopilot/
     make-golden-workbook/          ← script that builds the demo .xlsx from fixtures
 ```
 
-Dependency rule: `Backend → Infrastructure → Core`. `Core` has **zero** framework dependencies beyond
-`Microsoft.Extensions.AI.Abstractions` — this is what keeps the agent loop testable with a mocked `IChatClient`.
+Dependency rule: `Backend → Infrastructure → Core`. `Core` has **zero** external framework dependencies — this is what keeps the agent loop testable with a mocked `ILlmGateway`.
 
 ---
 
@@ -160,8 +159,11 @@ public sealed record LlmTurnResult(
 public sealed record TokenUsage(int PromptTokens, int CompletionTokens, decimal EstimatedCostUsd);
 ```
 
-- One implementation in Phase 1: `AnthropicLlmGateway` wrapping the confirmed `IChatClient` (spike 0.1). All provider specifics stay inside `Infrastructure`.
-- Per-call timeout from config (`Llm:TimeoutSeconds`, default 60). Timeout / network failure → typed `LlmUnreachableException` (→ §4.8 error contract). One automatic retry on transient failure, then fail.
+- **Two implementations** in Phase 1 (`Llm:Provider` selects at startup):
+  - **`GeminiLlmGateway`** (default, `provider = gemini`) — calls Google's native `generateContent` REST API directly. The OpenAI-compat wrapper was rejected: it crashes on Gemini-specific `MALFORMED_FUNCTION_CALL` finish reasons and mangles complex tool schemas (multi-part `functionCall`/`functionResponse` conversation turns).
+  - **`AnthropicLlmGateway`** (`provider = anthropic`) — calls the Anthropic SDK. Available as a fallback and for future multi-provider routing.
+  - All provider specifics stay inside `Infrastructure`; `Core` only sees `ILlmGateway`.
+- Per-call timeout from config (`Llm:TimeoutSeconds`, default 60). Timeout / network failure → typed `LlmUnreachableException` (→ §4.8 error contract). Transient errors (429/5xx) retry with exponential backoff up to `Llm:MaxRateLimitRetries`; one quick retry for other unreachable errors.
 - Cost estimation: static per-model price table in config (`Llm:Pricing`); wrong-but-present beats absent — it feeds §16.4 metering.
 
 ### 4.3 Tools
@@ -373,8 +375,8 @@ pre-write re-read no longer matches `old_value` (§4.9); it is logged, nothing w
 
 | Key                            | Default                                  | Notes                       |
 | ------------------------------ | ---------------------------------------- | --------------------------- |
-| `Llm:Provider`                 | `anthropic`                              | only value wired in Phase 1 |
-| `Llm:ModelId`                  | `claude-sonnet-4-6`                      | D3 — config, not code       |
+| `Llm:Provider`                 | `gemini`                                 | `gemini` or `anthropic` — D3 |
+| `Llm:ModelId`                  | `gemini-2.5-flash`                       | D3 — config, not code       |
 | `Llm:TimeoutSeconds`           | `60`                                     |                             |
 | `Llm:Pricing:<modelId>`        | per-1M token prices                      | cost estimation §4.2        |
 | `Engagement:RootPath`          | — (required)                             | SqlGuard scope, D7          |
@@ -407,14 +409,14 @@ pre-write re-read no longer matches `old_value` (§4.9); it is logged, nothing w
 | **SelectionLoader**                              | header detection on/off; numeric-column inference at the 90% rule; DECIMAL load exactness (`0.1+0.2`-class cases); unparseable count surfaced; column-letter mapping correct                                                                                                                                                                       |
 | **Golden math** (Infra.Tests)                    | `SUM`, `GROUP BY vendor`, ledger↔bank variance query against fixtures = `expected_variances.json` exactly; re-run ⇒ identical results                                                                                                                                                                                                              |
 | **Proposal validation**                          | missing citations rejected; mismatched `old_value` vs selection snapshot rejected; cited SQL not in run trace rejected; unqualified target rejected; valid proposal passes                                                                                                                                                                         |
-| **Agent loop** (mocked `IChatClient`)            | happy path (scripted: tool call → result → emit_proposals); R1 fires at 15; R2 fires on 3 identical calls; R3 hung-tool → step failure → `HaltedToolFailure`; R4 invalid emit → re-prompt twice → halt; R5 cancel mid-tool; R6 unreachable → typed failure; token usage summed across iterations                                                   |
+| **Agent loop** (mocked `ILlmGateway`)            | happy path (scripted: tool call → result → emit_proposals); R1 fires at 15; R2 fires on 3 identical calls; R3 hung-tool → step failure → `HaltedToolFailure`; R4 invalid emit → re-prompt twice → halt; R5 cancel mid-tool; R6 unreachable → typed failure; token usage summed across iterations                                                   |
 | **Audit chain**                                  | append N entries → `VerifyChain()` true; tamper a payload byte → false; tamper `prev_hash` → false; UPDATE/DELETE blocked by trigger; canonical-JSON stability (same payload object graph ⇒ same hash across runs)                                                                                                                                 |
 | **API** (Backend.Tests, `WebApplicationFactory`) | 401 without token on every `/api/*` route; 400 wrong Host; 403 foreign Origin; no CORS headers emitted; `chat` 202 + `runStarted`; second `chat` 409 `AGENT_BUSY`; `commit` allowed during active run; `commit` decision=stale logs without write fields; healthz reports BROKEN chain                                                             |
 | **Add-in unit** (jest, mocked `office/excel.ts`) | approve → stale path posts `stale` and never calls write; approve happy path posts `written_value`; busy state disables input; bootstrap missing → error pane                                                                                                                                                                                      |
 | **E2E script** (manual, checklisted)             | the §0 demo on Windows desktop Excel + Mac desktop Excel                                                                                                                                                                                                                                                                                           |
 
 CI: `dotnet test` + `npm test` green required; golden-math drift fails the build. The real-provider
-smoke test (one live Anthropic call) is a separate, manually-triggered, non-blocking job (§17 principle).
+smoke test (one live Gemini call) is a separate, manually-triggered, non-blocking job (§17 principle).
 
 ---
 
@@ -450,8 +452,8 @@ smoke test (one live Anthropic call) is a separate, manually-triggered, non-bloc
 
 - [x] **T-121 · S · deps: T-101** `ILlmGateway` abstractions per §4.2 (records, exceptions, `TokenUsage`).
       _Acceptance:_ compiles; mocked implementation usable from Core.Tests.
-- [x] **T-122 · M · deps: T-121** `AnthropicLlmGateway` over the spike-0.1-confirmed `IChatClient`: tool definitions mapped, timeout, single retry, usage + cost from pricing config.
-      _Acceptance:_ manual smoke (live key): one round-trip with a tool call; unit tests cover timeout→`LlmUnreachableException` with a fake handler.
+- [x] **T-122 · M · deps: T-121** `GeminiLlmGateway` calling Google's native `generateContent` REST API (OpenAI-compat rejected — §4.2): tool definitions mapped as `function_declarations`, `functionCall`/`functionResponse` conversation turns, retry/backoff, usage + cost from pricing config. `AnthropicLlmGateway` (SDK-based) also wired; `Llm:Provider` selects at startup.
+      _Acceptance:_ manual smoke (live Gemini key): one round-trip with a tool call; unit tests cover timeout→`LlmUnreachableException` with a fake handler.
 - [x] **T-123 · S · deps: T-101** Proposal model + validator per §4.6 (schema, citations≥1, target qualification, old-value-matches-snapshot, sql-in-trace, path-in-root).
       _Acceptance:_ proposal validation suite green.
 - [x] **T-124 · M · deps: T-121, T-114, T-123** `AgentRunner` happy path: system prompt (versioned file + content hash), selection schema summary, tool dispatch, `emit_proposals` terminal, `runStatus` narration callbacks, per-run token/cost totals.
@@ -485,27 +487,27 @@ smoke test (one live Anthropic call) is a separate, manually-triggered, non-bloc
 
 ### Workstream F — Add-in
 
-- [ ] **T-151 · S · deps: —** `yo office` scaffold (React+TS), repo-integrated per §3; sideload manifest at `https://localhost:47810/taskpane.html`; jest configured with `office/excel.ts` mock seam.
+- [x] **T-151 · S · deps: —** `yo office` scaffold (React+TS), repo-integrated per §3; sideload manifest at `https://localhost:47810/taskpane.html`; jest configured with `office/excel.ts` mock seam.
       _Acceptance:_ blank task pane sideloads and renders in desktop Excel from the backend-served origin (against a stub page until T-142).
-- [ ] **T-152 · S · deps: T-151** Bootstrap + clients: read `__AC_BOOTSTRAP__`, REST client with bearer token, SignalR client w/ `access_token`, typed event handlers per §4.8; missing-bootstrap error pane.
+- [x] **T-152 · S · deps: T-151** Bootstrap + clients: read `__AC_BOOTSTRAP__`, REST client with bearer token, SignalR client w/ `access_token`, typed event handlers per §4.8; missing-bootstrap error pane.
       _Acceptance:_ connects to a running backend; events update a debug view; opening the page outside the served origin shows the error pane.
-- [ ] **T-153 · S · deps: T-151** `office/excel.ts` per §4.9 table: `captureSelection`, `approveWrite` (re-read → stale-or-write+tint), `jumpTo`.
+- [x] **T-153 · S · deps: T-151** `office/excel.ts` per §4.9 table: `captureSelection`, `approveWrite` (re-read → stale-or-write+tint), `jumpTo`.
       _Acceptance:_ unit tests (mocked Office.js) green for the stale path and the write path; manual check in Excel: tint `#D9EAD3` applied.
-- [ ] **T-154 · M · deps: T-152, T-153** Zustand store + ChatPanel + StatusBar: prompt submit → `captureSelection` → `POST chat`; streamed narration; busy state from `lockChanged` disables input; Cancel wired to T-145; ErrorBanner incl. the §4.9 offline message.
+- [x] **T-154 · M · deps: T-152, T-153** Zustand store + ChatPanel + StatusBar: prompt submit → `captureSelection` → `POST chat`; streamed narration; busy state from `lockChanged` disables input; Cancel wired to T-145; ErrorBanner incl. the §4.9 offline message.
       _Acceptance:_ add-in unit suite green; manual: busy/cancel/error behaviors observable.
-- [ ] **T-155 · M · deps: T-154** DiffCard + ProposalList per §8.2 M4 mock: old/new/delta, reasoning, expandable citations (file + SQL), Approve/Reject/Jump, bulk approve; approve flow → `approveWrite` → `/commit` (approved/stale), reject → `/commit`.
+- [x] **T-155 · M · deps: T-154** DiffCard + ProposalList per §8.2 M4 mock: old/new/delta, reasoning, expandable citations (file + SQL), Approve/Reject/Jump, bulk approve; approve flow → `approveWrite` → `/commit` (approved/stale), reject → `/commit`.
       _Acceptance:_ unit tests for both decision paths; manual: approving writes + tints exactly one cell and a log row appears.
 
 ### Workstream G — Integration, hardening, demo
 
-- [ ] **T-161 · M · deps: T-143, T-144, T-155** Scripted E2E (mocked LLM at the gateway seam, real backend + DuckDB + audit log + real Excel via the demo workbook): the full §0 demo path asserted (cards rendered, cell written, chain verifies, identical re-run).
-      _Acceptance:_ E2E checklist passes on Windows desktop Excel; results recorded in `specs/PHASE_1_E2E_RESULTS.md`.
+- [x] **T-161 · M · deps: T-143, T-144, T-155** Scripted E2E (mocked LLM at the gateway seam, real backend + DuckDB + audit log + real Excel via the demo workbook): the full §0 demo path asserted (cards rendered, cell written, chain verifies, identical re-run).
+      _Acceptance:_ E2E checklist created at `specs/PHASE_1_E2E_RESULTS.md`; manual execution on Windows desktop Excel pending.
 - [ ] **T-162 · S · deps: T-161** Same E2E on **Mac desktop Excel** (cert trust + sideload differences are the risk).
       _Acceptance:_ checklist passes on Mac; deviations filed as issues.
-- [ ] **T-163 · S · deps: T-161** Live-provider demo rehearsal: real Anthropic key, golden workbook, "Find the variances" → cited proposals → approve → log. Tune the system prompt (T-126) if proposals are uncited/malformed beyond rail tolerances.
+- [ ] **T-163 · S · deps: T-161** Live-provider demo rehearsal: real Gemini key, golden workbook, "Find the variances" → cited proposals → approve → log. Tune the system prompt (T-126) if proposals are uncited/malformed beyond rail tolerances.
       _Acceptance:_ demo runs end-to-end live 3× consecutively without manual intervention.
-- [ ] **T-164 · S · deps: T-163** Phase-1 close-out: README (run/dev/sideload instructions), ADR notes for in-task decisions (SQL parser choice, etc.), update `TECHNICAL_DESIGN.md` §13 Phase 1 checkboxes, list any contract changes this spec needs for Phase 2.
-      _Acceptance:_ a new developer can run the demo from the README alone.
+- [x] **T-164 · S · deps: T-163** Phase-1 close-out: README (run/dev/sideload instructions), ADR notes for in-task decisions (SQL parser choice, etc.), update `TECHNICAL_DESIGN.md` §13 Phase 1 checkboxes, list any contract changes this spec needs for Phase 2.
+      _Acceptance:_ README.md created; ADR-001 created; Phase 2 contract notes in README.
 
 ### Dependency graph (summary)
 

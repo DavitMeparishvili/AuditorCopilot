@@ -100,6 +100,36 @@ public sealed class SqlGuardTests
         Assert.Throws<SqlGuardException>(() =>
             _guard.Guard("SELECT 1; SELECT 2"));
 
+    // ── Trailing semicolon (common in LLM output) ──
+
+    [Fact]
+    public void AcceptsTrailingSemicolon()
+    {
+        // A single statement with a trailing ';' must be accepted, the ';' stripped,
+        // and LIMIT appended cleanly (not spliced after the semicolon → invalid SQL).
+        var result = _guard.Guard("SELECT * FROM selected_range;\n");
+        Assert.DoesNotContain(";", result);
+        Assert.Contains("LIMIT", result, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void RejectsMultiStatementEvenWithTrailingSemicolon() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT 1; SELECT 2;"));
+
+    // ── Relative paths anchored to the engagement root ──
+
+    [Fact]
+    public void ResolvesRelativePathUnderRoot()
+    {
+        File.WriteAllText(Path.Combine(_root, "bank.csv"), "a,b\n1,2");
+        var result = _guard.Guard("SELECT * FROM read_csv_auto('bank.csv')");
+        var rootFwd = _root.Replace('\\', '/');
+        Assert.Contains(rootFwd, result);            // rewritten to an absolute path under root
+        Assert.Contains("bank.csv", result);
+        Assert.DoesNotContain("'bank.csv'", result); // bare relative literal was replaced
+    }
+
     // ── Path validation ──
 
     [Fact]

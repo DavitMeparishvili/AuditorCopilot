@@ -3,8 +3,12 @@
 > **"Cursor for Auditors"** — a local-first AI copilot for financial auditors and finance professionals: a standalone desktop hub plus an Office (Excel/Word) add-in over a shared local engine, that reconciles data, vouches invoices, interprets IFRS, and drafts working papers — while keeping raw client data on the auditor's machine.
 
 **Author:** davit.meparishvili@tipalti.com
-**Date:** 2026-06-13
-**Status:** Draft v0.3 (refined; open questions in §14)
+**Date:** 2026-06-14
+**Status:** Draft v0.3.2 (refined; open questions in §14)
+
+> **v0.3.2 changes:** locked **Gemini as the Phase 1 provider** via a direct native REST API gateway (`GeminiLlmGateway`). The `Microsoft.Extensions.AI` `IChatClient` / OpenAI-compat layer was rejected for Gemini: it crashes on `MALFORMED_FUNCTION_CALL` finish reasons and mangles multi-part `functionCall`/`functionResponse` conversation turns. `ILlmGateway` remains the stable abstraction — provider implementations may call APIs directly rather than through `IChatClient` when there are compatibility reasons; `AnthropicLlmGateway` (SDK-based) is wired in parallel and selectable via `Llm:Provider = anthropic`. Design sticks with Gemini for now; the gateway abstraction keeps any future provider addition a config-and-impl change with no `Core` impact. Updated §6.7, §10, and §13 Phase 1 to reflect.
+
+> **v0.3.1 changes:** locked the hub's **visual/UX form** — a modern three-pane agentic workspace (left navigation/context · middle agent-chat · right diff/proposal review) in a dark-mode-first, keyboard-first aesthetic in the Codex/Cursor lineage (§6.2.1), with the add-in as the single-column reduction of the same shared components; added the layout build step + responsive-collapse test to Phase 6 (§13).
 
 > **v0.3 changes:** resolved four scope ambiguities (Word = headless generation only in v1; desktop Office only — no Excel on the web; BYO-key credentials for v1, managed keys deferred and specified as vending-only; laptop-first with VDI as a named risk). Fixed internal contradictions: backend lifecycle vs. hub quit (§6.1/§9.3), tie-out audit logic (§8.2 M6), backend calling Office.js (§8.2 M6), managed-keys proxy vs. privacy claim (§11.3), shared global library vs. deferred concurrency (§6.13), manifest port vs. dynamic ports (§9.5). Added: stale-proposal handling + sheet-qualified targets (§6.10), prompt-injection defense (§8.3), hybrid retrieval (§6.6), SqlGuard path canonicalization + DNS-rebinding defense (§8.2 M1/§6.1), audit-log threat model + anchoring (§6.11), currency-aware decimals (§8.2 M2), encryption at rest + retention (§8.1).
 
@@ -269,6 +273,45 @@ The primary surface — where the auditor starts their day, manages client engag
 
 **Session sharing:** the hub and add-in connect to the same backend process and the same SignalR hub. If the auditor indexes files in the hub, those files are immediately available to the agent inside the add-in, and vice versa.
 
+#### 6.2.1 Hub layout & visual design — the three-pane agentic workspace
+
+> **Locked 2026-06-13.** The hub's target form is a **modern three-pane agentic workspace** in the lineage of OpenAI Codex / Cursor / Claude Code's desktop surfaces — *not* a traditional toolbar-and-ribbon enterprise app. This pins **form**, where §6.2 above pinned **function**. Applies to the Electron hub (Phase 6); the add-in is the single-column reduction of the same components (§6.4).
+
+**Why a three-pane layout:** the auditor's loop is *context → conversation → review*. A pane for each keeps all three visible at once — they pick what they're working on, drive the agent, and adjudicate its output without losing any of the others. This is the same spatial model the auditor already trusts from agentic coding tools, applied to audit evidence instead of source files.
+
+```
+┌───────────────┬─────────────────────────────┬──────────────────────────┐
+│  LEFT          │   MIDDLE                     │   RIGHT                   │
+│  Navigation /  │   Agent / Chat               │   Diff / Proposal review  │
+│  context       │                              │                           │
+│                │                              │                           │
+│ ▸ New thread   │  ┌ task title ────────────┐  │  N items changed          │
+│ ▸ Automations  │  │ Reconcile Q1 ledger    │  │  ┌──────────────────────┐ │
+│ ▸ Skills       │  └────────────────────────┘  │  │ Recon!D45            │ │
+│                │                              │  │  5,000.00 → 4,500.00 │ │
+│ THREADS        │  ⋮ Reading ledger…          │  │  Δ −500.00           │ │
+│  Reconcile Q1  │  ⋮ Running SQL…             │  │  reasoning + cite ▾  │ │
+│  Lease memo    │  ⋮ Found 3 discrepancies…   │  │  [Approve] [Reject]  │ │
+│  IFRS Q&A      │                              │  └──────────────────────┘ │
+│                │                              │  … more cards …           │
+│ FILES          │  ┌──────────────────────┐    │                           │
+│  ● ledger.csv  │  │ Ask… │  [Opus ▾] [▶] │    │  [Approve all]            │
+│  ● bank.csv    │  └──────────────────────┘    │  [Open log]               │
+└───────────────┴─────────────────────────────┴──────────────────────────┘
+```
+
+**Pane contents** (each maps to a §6.2 panel — the layout *places* them, it doesn't add new function):
+
+- **Left — navigation & context.** Engagement/project switcher at top; **New thread** + **Skills** toggles + **Automations** (Release-2 workflows, §6.9); a **Threads/history** list (past and active agent runs, each resumable); the **File manager** with index-status dots (gray/yellow/green, §6.2). This is the "what am I working on" pane.
+- **Middle — agent/chat.** The core interaction surface (§6.2/§6.3): the active thread's conversation, live agent narration streamed token-by-token ("Reading ledger… Running SQL… Found 3 discrepancies…", §6.3), the prompt input, the **agent/chat mode toggle**, and the **model-preset switcher** docked in the input bar (§6.2 model switcher). This is "drive the agent."
+- **Right — diff/proposal review.** The stack of **diff cards** (§6.10 Propose→Diff→Commit): old/new/delta, reasoning, expandable citation (file + SQL + row range), per-card **Approve / Reject / Jump-to-cell**, plus **bulk approve** and a jump to the **audit-log viewer** (§6.2/§6.11). This is "adjudicate the output" — and it is the *only* path that commits a change, in either surface.
+
+**Aesthetic direction (locked):** dark-mode-first with a light theme; quiet, dense, monospace for code/SQL/diffs and a clean sans for prose; restraint over chrome — no ribbons, minimal borders, color reserved for *meaning* (red struck-through old / green new in diffs, the gray/yellow/green index dots, the busy/offline state dots, §16.2). Keyboard-first: `Ctrl/Cmd+K` command palette, thread switching, approve/reject shortcuts. The bar is "an auditor who uses Cursor feels at home instantly."
+
+**Responsive / collapse behavior:** the side panes collapse to icon rails on narrow windows; below a breakpoint the hub falls back to the **single-column** stack — which *is* the add-in's layout (§6.4: StatusBar → Chat → Diff cards stacked vertically). This is deliberate: the same shared component library renders three-pane in the hub and single-column in the cramped Excel task pane, so the right pane's diff cards and the middle pane's chat are **literally the same React components** in both surfaces (§6.2 code-sharing), never a fork.
+
+**Boundary with the add-in (§6.4):** the add-in does **not** attempt three panes — Excel itself is the "left/context" pane (the open workbook) and the "right/target" surface (cells get written in place), so the task pane only needs the middle (chat) + a diff-card list. The three-pane layout is a **hub-only** concern; the components are shared, the arrangement is not.
+
 ### 6.3 Agent mode vs Chat mode
 Both surfaces expose a toggle between two interaction modes, sent as a flag to the backend with each request.
 
@@ -308,8 +351,10 @@ Agent mode uses the same tools (DuckDB, RAG, OpenXML) as chat mode — the diffe
 - **Two tiers:** the index exists at two scopes — a **global firm knowledge base** (IFRS interpretations, policy) and the **per-engagement** evidence store. Both are searched and layered at query time (§6.13).
 
 ### 6.7 Orchestration / agent layer (model-agnostic)
-- **Abstraction:** depend on `Microsoft.Extensions.AI`'s `IChatClient` / `IEmbeddingGenerator`, behind your own `ILlmGateway` interface so providers and even the agent framework are swappable.
-- **Model switching:** DI-registered clients per provider; the sidebar dropdown selects which **model preset** (provider + model ID + settings — §6.2) handles a request. Presets span tiers within a provider (Opus vs. Sonnet) as well as across providers (Claude vs. GPT vs. Gemini); per-deployment, a preset can point at the customer's private endpoint. Per-task *defaults* (e.g. a long-context model for doc reading, a cheaper model for SQL generation) are deployment config layered under the user's explicit pick — the dropdown always wins for that request. Automatic difficulty-based routing (the system downshifts easy tasks itself) is Release 2 (§4.2), built on the §16.4 per-run cost telemetry.
+- **Abstraction:** the stable boundary is **`ILlmGateway`** — a single interface owned by `Core` that the agent loop calls. Concrete implementations live in `Infrastructure` and may call providers however they need to: the Gemini gateway calls Google's native `generateContent` REST API directly; the Anthropic gateway uses the Anthropic SDK. `Microsoft.Extensions.AI`'s `IChatClient` is available and may be used where it fits, but it is **not** the contract — provider specifics are fully encapsulated in `Infrastructure`. Adding a new provider is a new `Infrastructure` class + a `Program.cs` registration; `Core` is unaffected.
+- **Why not `IChatClient` for Gemini:** Gemini's OpenAI-compatibility layer crashes on `MALFORMED_FUNCTION_CALL` finish reasons and corrupts multi-part `functionCall`/`functionResponse` conversation turns. The native REST API handles these correctly and gives full control over the Gemini conversation format.
+- **Current provider:** Gemini (`gemini-2.5-flash`, configurable). Anthropic (`claude-sonnet-4-6`) is wired and selectable via `Llm:Provider = anthropic`. Other providers follow the same pattern.
+- **Model switching:** the sidebar dropdown selects which **model preset** (provider + model ID + settings — §6.2) handles a request. Presets span tiers within a provider (Flash vs. Flash-Lite) as well as across providers (Gemini vs. Claude vs. GPT); per-deployment, a preset can point at the customer's private endpoint. Per-task *defaults* are deployment config layered under the user's explicit pick — the dropdown always wins for that request. Automatic difficulty-based routing is Release 2 (§4.2), built on the §16.4 per-run cost telemetry.
 - **Tool/function calling:** register tools — `ExecuteLedgerQuery(sql)`, `SearchDocuments(question)`, `GenerateConfirmationLetter(args)`, `ReadExcelRange(addr)`. The agent loop: model proposes tool call → backend validates + executes → result fed back → model continues → emits a structured **Proposal** (never free-form writes).
 - **Build vs reuse:** prefer a thin, owned agent loop over an unverified built-in "harness" (see §3.3). The loop owns: tool dispatch, validation, retries, token/cost tracking, and full tracing for the audit log.
 
@@ -887,7 +932,7 @@ User experience:
 |---|---|---|
 | Backend runtime | .NET 8+ | Tray service / Web API |
 | API / streaming | ASP.NET Core + SignalR | loopback, token-authed |
-| LLM orchestration | `Microsoft.Extensions.AI` (`IChatClient`) behind own gateway | model-agnostic; verify Agent Framework specifics |
+| LLM orchestration | own `ILlmGateway` abstraction; Gemini via native REST, Anthropic via SDK | model-agnostic; `IChatClient` used where compatible (§6.7) |
 | Structured math | DuckDB.NET | SQL over local CSV/XLSX/Parquet |
 | Embeddings | ONNX Runtime + `all-MiniLM-L6-v2` | **local** |
 | Vector + keyword store | SQLite + `sqlite-vec` + FTS5 | single-file, shareable; hybrid retrieval (§6.6) |
@@ -1024,7 +1069,7 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 
 | # | Spike | Question it answers | Pass criterion |
 |---|---|---|---|
-| 0.1 | **Framework reality check** (§3.3) | Do `Microsoft.Extensions.AI` / Agent Framework packages actually exist at the versions/APIs the design assumes? Is there a usable "harness"/skills loader, or do we own the loop? | Confirmed package names + a 20-line `IChatClient` tool-call round-trip working against one provider |
+| 0.1 | **Framework reality check** (§3.3) | Do `Microsoft.Extensions.AI` / Agent Framework packages actually exist at the versions/APIs the design assumes? Is there a usable "harness"/skills loader, or do we own the loop? | **Outcome:** we own the loop. `Microsoft.Extensions.AI` packages exist but `IChatClient` via OpenAI-compat was rejected for Gemini (crashes on `MALFORMED_FUNCTION_CALL`, mangles tool schemas — §6.7). Gemini uses native REST API directly; Anthropic uses its SDK. The `ILlmGateway` abstraction encapsulates both. |
 | 0.2 | **DuckDB performance** | Can DuckDB.NET query a 500k-row CSV on disk in <50ms with `DECIMAL` aggregation? | `SELECT SUM(amount)` over 500k rows returns exact result <50ms |
 | 0.3 | **Local ONNX embeddings** | Does `all-MiniLM-L6-v2` run on ONNX Runtime in .NET on a normal laptop CPU at acceptable speed? | Embeds 100 paragraphs/sec, no GPU, <100MB model load |
 | 0.4 | **Office.js read/write** | Can a `yo office` add-in read the selected range and write a value back + tint a cell, over localhost HTTPS? | Round-trip: select cells → POST to localhost → write value + green fill |
@@ -1042,7 +1087,7 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 
 **Backend:**
 1. ASP.NET Core Web API, Kestrel bound to `127.0.0.1`, SignalR hub registered.
-2. `ILlmGateway` abstraction (§6.7) + one concrete provider wired (e.g. Claude) behind it.
+2. `ILlmGateway` abstraction (§6.7) + Gemini wired as the primary provider (native REST); Anthropic as a selectable fallback. Provider selected by `Llm:Provider` config.
 3. **Proposal schema** (§6.10) as a typed contract — `target_cell`, `old_value`, `new_value`, `reasoning`, **required** `citations[]`. Reject any agent output missing citations.
 4. `SqlGuard` (§8.2 Mechanism 1): SELECT-only, path allow-list, row cap, statement timeout.
 5. `ExecuteLedgerQuery(sql)` tool → SqlGuard → DuckDB → result. Enforce `DECIMAL(18,2)`.
@@ -1129,14 +1174,14 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 ### Phase 6 — Standalone hub (Electron) (size: L)
 **Goal:** the second surface. Deliberately late — the add-in proves the model first, then the hub reuses its components.
 1. Extract the ~80% shared React components (chat, diff cards, skill toggles, model switcher, file list) into a shared library (§6.2).
-2. Electron shell hosting the shared library + hub-only panels: project/client manager, file manager, audit-log viewer.
+2. **Three-pane workspace layout & visual design** (§6.2.1): build the Electron shell as the left (navigation/context: engagement switcher, threads/history, skills, file manager) / middle (agent-chat + mode toggle + model switcher) / right (diff-card review + audit-log jump) layout, in the locked dark-mode-first agentic aesthetic. Wire the responsive collapse to the single-column add-in layout (same components, §6.4) and the `Ctrl/Cmd+K` command palette. Hub-only panels (project/client manager, file manager, audit-log viewer) fill the left/right panes.
 3. Hub **attach-or-spawn** to the backend (§9.3): read port+token file and attach if running; spawn *detached* if not. No kill-on-quit — the backend outlives the hub by design.
 4. Verify the **installer-registered backend autostart** (tray/menu bar, §9.3) end-to-end with the hub: close hub → backend keeps serving the add-in; tray "Quit" stops it.
 5. **Shared session**: hub and add-in connect to the same backend + SignalR hub; files indexed in one are live in the other. The run-lock (§16.1) now spans both surfaces — a run started in the hub shows as "busy" in the add-in, and vice versa; both observe the lock via SignalR.
 
-**Tests (§17):** shared-session test (file indexed in hub appears in add-in's state); cross-surface run-lock test (run in one surface blocks the other); backend-survives-hub-close test.
+**Tests (§17):** shared-session test (file indexed in hub appears in add-in's state); cross-surface run-lock test (run in one surface blocks the other); backend-survives-hub-close test; three-pane responsive-collapse test (narrow window → single-column add-in layout renders from the same components, §6.2.1).
 
-**Definition of done:** index files in the hub → open Excel → the add-in sees them immediately, same agent context; a run started in the hub blocks a run in the add-in; close the hub → backend keeps running → add-in still works.
+**Definition of done:** the hub opens as the three-pane workspace (§6.2.1) in the locked aesthetic; index files in the hub → open Excel → the add-in sees them immediately, same agent context; a run started in the hub blocks a run in the add-in; close the hub → backend keeps running → add-in still works.
 
 ---
 

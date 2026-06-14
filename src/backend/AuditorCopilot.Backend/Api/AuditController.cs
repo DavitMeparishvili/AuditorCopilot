@@ -22,9 +22,12 @@ public sealed class AuditController(
     DuckDbConnectionFactory duckFactory,
     SelectionLoader selectionLoader,
     SqlGuard sqlGuard,
+    EngagementFileInspector fileInspector,
     IHubContext<SessionHub> hub,
     IOptions<LlmOptions> llmOptions,
-    ILogger<AuditController> logger) : ControllerBase
+    IOptions<DuckOptions> duckOptions,
+    ILogger<AuditController> logger,
+    ILogger<ExecuteLedgerQueryTool> toolLogger) : ControllerBase
 {
     [HttpPost("chat")]
     public async Task<IActionResult> Chat([FromBody] ChatRequest req)
@@ -57,9 +60,12 @@ public sealed class AuditController(
                 await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = true, activeRunId = runId }, cts.Token);
                 await hub.Clients.All.SendAsync(SessionHubEvents.RunStarted, new { runId }, cts.Token);
 
-                // Create per-run DuckDB connection and load selection
+                // Create per-run DuckDB connection, load selection, and wire the tool to it.
+                // ExecuteLedgerQueryTool MUST share this connection — it is the one with selected_range.
                 using var conn = duckFactory.CreateRunConnection();
                 var schema = selectionLoader.Load(conn, req.Selection);
+                var ledgerTool = new ExecuteLedgerQueryTool(conn, sqlGuard, duckOptions, toolLogger);
+                var availableFiles = fileInspector.Inspect(conn);
 
                 var result = await agentRunner.RunAsync(
                     runId,
@@ -72,7 +78,9 @@ public sealed class AuditController(
                     onToken: async (delta, ct) =>
                         await hub.Clients.All.SendAsync(SessionHubEvents.TokenStream,
                             new { runId, delta }, ct),
-                    cts.Token);
+                    cts.Token,
+                    perRunTools: [ledgerTool],
+                    availableFiles: availableFiles);
 
                 // Log terminal
                 auditStore.Append(new AuditEntry

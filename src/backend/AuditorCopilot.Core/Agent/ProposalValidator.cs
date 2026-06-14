@@ -49,7 +49,7 @@ public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProp
                 continue;
             }
 
-            proposals.Add(ParseProposal(id, runId, el));
+            proposals.Add(ParseProposal(id, runId, el, selectionSchema));
         }
 
         return (proposals, errors);
@@ -60,93 +60,50 @@ public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProp
     {
         var errs = new List<ProposalValidationError>();
 
-        // action must be update_cell
-        if (!el.TryGetProperty("action", out var actionEl) || actionEl.GetString() != "update_cell")
-            errs.Add(new(id, "INVALID_ACTION", "Only 'update_cell' is supported in Phase 1"));
+        // Flat format: cell = A1 address; workbook+sheet injected from schema.
+        if (!el.TryGetProperty("cell", out var cellEl) || string.IsNullOrWhiteSpace(cellEl.GetString()))
+            errs.Add(new(id, "MISSING_CELL", "cell (A1 address) is required"));
 
-        // target must be fully qualified and inside selection
-        if (!el.TryGetProperty("target", out var targetEl))
+        // sql is the citation — must match something actually executed this run.
+        if (!el.TryGetProperty("sql", out var sqlEl) || string.IsNullOrWhiteSpace(sqlEl.GetString()))
         {
-            errs.Add(new(id, "MISSING_TARGET", "target is required"));
+            errs.Add(new(id, "MISSING_SQL", "sql (the query that found this discrepancy) is required"));
         }
         else
         {
-            var wb = targetEl.TryGetProperty("workbook", out var wbEl) ? wbEl.GetString() : null;
-            var sh = targetEl.TryGetProperty("sheet", out var shEl) ? shEl.GetString() : null;
-            var cell = targetEl.TryGetProperty("cell", out var cellEl) ? cellEl.GetString() : null;
-
-            if (string.IsNullOrWhiteSpace(wb) || string.IsNullOrWhiteSpace(sh) || string.IsNullOrWhiteSpace(cell))
-                errs.Add(new(id, "UNQUALIFIED_TARGET", "target.workbook, target.sheet, and target.cell are required"));
-            else if (!string.Equals(wb, schema.Workbook, StringComparison.OrdinalIgnoreCase) ||
-                     !string.Equals(sh, schema.Sheet, StringComparison.OrdinalIgnoreCase))
-                errs.Add(new(id, "TARGET_OUTSIDE_SELECTION", "target must be within the captured selection's workbook and sheet"));
+            var sql = sqlEl.GetString()!;
+            if (!executedSql.Contains(sql))
+                errs.Add(new(id, "CITATION_SQL_NOT_IN_TRACE", "sql was not executed in this run"));
         }
 
-        // citations >= 1
-        if (!el.TryGetProperty("citations", out var citsEl) || citsEl.ValueKind != JsonValueKind.Array || citsEl.GetArrayLength() == 0)
-        {
-            errs.Add(new(id, "MISSING_CITATIONS", "At least one citation is required"));
-        }
-        else
-        {
-            // Each data citation's SQL must be one the run actually executed
-            foreach (var cit in citsEl.EnumerateArray())
-            {
-                var kind = cit.TryGetProperty("kind", out var kindEl) ? kindEl.GetString() : null;
-                if (kind == "data" && cit.TryGetProperty("sql", out var sqlEl))
-                {
-                    var sql = sqlEl.GetString() ?? "";
-                    if (!executedSql.Contains(sql))
-                        errs.Add(new(id, "CITATION_SQL_NOT_IN_TRACE", $"Cited SQL was not executed in this run"));
-                }
-            }
-        }
-
-        // old_value must be present (backend verifies against snapshot at write time via approveWrite)
         if (!el.TryGetProperty("old_value", out var oldEl) || string.IsNullOrEmpty(oldEl.GetString()))
             errs.Add(new(id, "MISSING_OLD_VALUE", "old_value is required"));
 
-        // new_value and reasoning required
         if (!el.TryGetProperty("new_value", out _))
             errs.Add(new(id, "MISSING_NEW_VALUE", "new_value is required"));
+
         if (!el.TryGetProperty("reasoning", out var reasonEl) || string.IsNullOrEmpty(reasonEl.GetString()))
             errs.Add(new(id, "MISSING_REASONING", "reasoning is required"));
 
         return errs;
     }
 
-    static Proposal ParseProposal(string id, string runId, JsonElement el)
+    static Proposal ParseProposal(string id, string runId, JsonElement el, SelectionSchema schema)
     {
-        var targetEl = el.GetProperty("target");
-        var target = new ProposalTarget(
-            targetEl.GetProperty("workbook").GetString()!,
-            targetEl.GetProperty("sheet").GetString()!,
-            targetEl.GetProperty("cell").GetString()!);
+        var cell = el.TryGetProperty("cell", out var cellEl) ? cellEl.GetString() ?? "" : "";
+        var target = new ProposalTarget(schema.Workbook, schema.Sheet, cell);
 
-        var citations = new List<Citation>();
-        if (el.TryGetProperty("citations", out var citsEl))
+        var sql = el.TryGetProperty("sql", out var sqlEl) ? sqlEl.GetString() ?? "" : "";
+        var citations = new List<Citation>
         {
-            foreach (var cit in citsEl.EnumerateArray())
-            {
-                var kind = cit.TryGetProperty("kind", out var kEl) ? kEl.GetString() ?? "data" : "data";
-                if (kind == "data")
-                    citations.Add(new Citation("data", Data: new CitationData(
-                        cit.TryGetProperty("file", out var fEl) ? fEl.GetString() ?? "" : "",
-                        cit.TryGetProperty("full_path", out var fpEl) ? fpEl.GetString() ?? "" : "",
-                        cit.TryGetProperty("sql", out var sqlEl) ? sqlEl.GetString() ?? "" : "",
-                        cit.TryGetProperty("row_range", out var rrEl) ? rrEl.GetString() ?? "" : "")));
-                else if (kind == "selection")
-                    citations.Add(new Citation("selection", Selection: new CitationSelection(
-                        cit.TryGetProperty("sheet", out var shEl) ? shEl.GetString() ?? "" : "",
-                        cit.TryGetProperty("cells", out var cEl) ? cEl.GetString() ?? "" : "")));
-            }
-        }
+            new("data", Data: new CitationData("", "", sql, ""))
+        };
 
         return new Proposal(
             id, runId,
-            el.TryGetProperty("action", out var actEl) ? actEl.GetString() ?? "update_cell" : "update_cell",
+            "update_cell",
             target,
-            el.TryGetProperty("value_kind", out var vkEl) ? vkEl.GetString() ?? "value" : "value",
+            "value",
             el.TryGetProperty("old_value", out var ovEl) ? ovEl.GetString() ?? "" : "",
             el.TryGetProperty("new_value", out var nvEl) ? nvEl.GetString() ?? "" : "",
             el.TryGetProperty("reasoning", out var rEl) ? rEl.GetString() ?? "" : "",

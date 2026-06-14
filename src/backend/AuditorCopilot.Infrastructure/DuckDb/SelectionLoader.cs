@@ -68,8 +68,13 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
                 unparseableCounts[c]));
         }
 
+        // Compute the Excel row number for each data row so the agent can build cell addresses.
+        // e.g. range A1:D200 with headers → data row 0 is Excel row 2.
+        int startRow = ParseStartRow(selection.RangeA1);
+        int dataStartRow = startRow + (hasHeaders ? 1 : 0);
+
         // Create the table in DuckDB
-        CreateTable(conn, "selected_range", columnInfos, dataRows, isNumeric);
+        CreateTable(conn, "selected_range", columnInfos, dataRows, isNumeric, dataStartRow);
 
         logger.LogInformation("Loaded {RowCount} rows into selected_range ({ColCount} columns)",
             dataRows.Count, colCount);
@@ -77,10 +82,11 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
         return new SelectionSchema(columnInfos, dataRows.Count, selection.RangeA1, selection.Sheet, selection.Workbook);
     }
 
-    static void CreateTable(DuckDBConnection conn, string tableName, List<CoreColumnInfo> cols, List<IReadOnlyList<object?>> rows, bool[] isNumeric)
+    static void CreateTable(DuckDBConnection conn, string tableName, List<CoreColumnInfo> cols,
+        List<IReadOnlyList<object?>> rows, bool[] isNumeric, int dataStartRow)
     {
         var sb = new StringBuilder();
-        sb.Append($"CREATE OR REPLACE TABLE {tableName} (");
+        sb.Append($"CREATE OR REPLACE TABLE {tableName} (_row_num INTEGER, ");
         sb.Append(string.Join(", ", cols.Select(c => $"\"{c.Name}\" {c.InferredType}")));
         sb.Append(')');
 
@@ -90,20 +96,21 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
 
         if (rows.Count == 0) return;
 
-        // Batch insert using parameterized VALUES
-        // For large datasets we insert in chunks of 1000
         const int chunkSize = 1000;
         for (var start = 0; start < rows.Count; start += chunkSize)
         {
             var chunk = rows.Skip(start).Take(chunkSize).ToList();
             var insertSb = new StringBuilder($"INSERT INTO {tableName} VALUES ");
             var sep = "";
-            foreach (var row in chunk)
+            for (var chunkIdx = 0; chunkIdx < chunk.Count; chunkIdx++)
             {
+                var row = chunk[chunkIdx];
+                var rowNum = dataStartRow + start + chunkIdx;
                 insertSb.Append(sep).Append('(');
+                insertSb.Append(rowNum); // _row_num first
                 for (var c = 0; c < cols.Count; c++)
                 {
-                    if (c > 0) insertSb.Append(',');
+                    insertSb.Append(',');
                     var cellVal = c < row.Count ? row[c] : null;
                     if (cellVal == null || string.IsNullOrWhiteSpace(cellVal.ToString()))
                     {
@@ -114,7 +121,7 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
                         if (TryParseDecimal(cellVal.ToString()!, out var dec))
                             insertSb.Append(dec.ToString(System.Globalization.CultureInfo.InvariantCulture));
                         else
-                            insertSb.Append("NULL"); // unparseable in numeric column → NULL
+                            insertSb.Append("NULL");
                     }
                     else
                     {
@@ -175,6 +182,12 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
             index = (index - 1) / 26;
         }
         return result;
+    }
+
+    static int ParseStartRow(string rangeA1)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(rangeA1, @"[A-Za-z]+(\d+)");
+        return m.Success && int.TryParse(m.Groups[1].Value, out var r) ? r : 1;
     }
 
     static string Sanitize(string header) =>

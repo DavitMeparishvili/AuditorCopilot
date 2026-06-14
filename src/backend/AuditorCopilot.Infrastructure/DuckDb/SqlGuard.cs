@@ -29,6 +29,14 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
         if (string.IsNullOrWhiteSpace(sql))
             throw new SqlGuardException("SQL must not be empty");
 
+        // Normalize: trim surrounding whitespace and strip trailing semicolon(s).
+        // A trailing ';' is valid single-statement SQL and common in LLM output;
+        // stripping it here keeps a genuine second statement (internal ';' with
+        // content after it) detectable below, and lets EnforceLimit append cleanly.
+        sql = sql.Trim();
+        while (sql.EndsWith(';'))
+            sql = sql[..^1].TrimEnd();
+
         // Rule 1: reject multiple statements (simple heuristic — semicolon outside quotes)
         if (CountStatementsOutsideQuotes(sql) > 1)
             throw new SqlGuardException("Only a single SELECT statement is allowed");
@@ -47,10 +55,15 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
                 throw new SqlGuardException($"Keyword '{kw}' is not allowed");
         }
 
-        // Rule 2 + 3: extract file paths from read_csv_auto / read_csv and validate them
+        // Rule 2 + 3: extract file paths from read_csv_auto / read_csv, validate them,
+        // and rewrite relative paths to their engagement-root-anchored absolute form so
+        // DuckDB reads the intended file regardless of the process working directory.
         foreach (var path in ExtractFilePaths(sql))
         {
-            ValidateFilePath(path);
+            var resolved = ValidateFilePath(path);
+            if (resolved != null)
+                sql = sql.Replace("'" + path + "'", "'" + resolved + "'")
+                         .Replace("\"" + path + "\"", "\"" + resolved + "\"");
         }
 
         // Rule 5: validate table references (only selected_range and guarded file reads)
@@ -62,22 +75,39 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
         return sql;
     }
 
-    void ValidateFilePath(string rawPath)
+    /// <summary>
+    /// Validates a file path is inside the engagement root. Returns the rewritten
+    /// absolute path (forward-slashed) when the input was relative — so the caller
+    /// can substitute it into the SQL — or null when the path is left unchanged
+    /// (already-absolute or UNC paths pass through after validation).
+    /// </summary>
+    string? ValidateFilePath(string rawPath)
     {
         // Reject UNC paths not under root
         if (rawPath.StartsWith(@"\\", StringComparison.Ordinal) || rawPath.StartsWith("//", StringComparison.Ordinal))
         {
             var full = Path.GetFullPath(rawPath);
             AssertUnderRoot(full, rawPath);
-            return;
+            return null;
         }
 
         // Reject traversal
         if (rawPath.Contains("..", StringComparison.Ordinal))
             throw new SqlGuardException($"Path traversal detected in: {rawPath}");
 
-        var canonical = Path.GetFullPath(rawPath);
-        AssertUnderRoot(canonical, rawPath);
+        if (Path.IsPathRooted(rawPath))
+        {
+            // Absolute path — validate and leave as-is.
+            var canonical = Path.GetFullPath(rawPath);
+            AssertUnderRoot(canonical, rawPath);
+            return null;
+        }
+
+        // Relative path — anchor to the engagement root, validate, and rewrite.
+        var rootDir = _root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var resolved = Path.GetFullPath(rawPath, rootDir);
+        AssertUnderRoot(resolved, rawPath);
+        return resolved.Replace('\\', '/');
     }
 
     void AssertUnderRoot(string canonical, string original)

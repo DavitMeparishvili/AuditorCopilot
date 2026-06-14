@@ -24,6 +24,37 @@ public sealed class AgentRunner(
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
         tools.ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase);
 
+    // Flat schema — one level of nesting only. Gemini's OpenAI-compatible endpoint
+    // reliably fails (MALFORMED_FUNCTION_CALL) on schemas with objects nested inside
+    // array items. workbook/sheet are injected server-side from SelectionSchema.
+    static readonly ToolDefinition EmitProposalsDefinition = new(
+        "emit_proposals",
+        "Submit proposed cell changes backed by SQL evidence. Call this once when you have findings.",
+        """
+        {
+          "type": "object",
+          "properties": {
+            "proposals": {
+              "type": "array",
+              "description": "List of proposed cell corrections.",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "proposal_id": { "type": "string", "description": "Unique short ID, e.g. p1" },
+                  "cell":        { "type": "string", "description": "A1 cell address to update, e.g. D20" },
+                  "old_value":   { "type": "string", "description": "Current cell value (exact)" },
+                  "new_value":   { "type": "string", "description": "Corrected value" },
+                  "reasoning":   { "type": "string", "description": "Why this change is needed" },
+                  "sql":         { "type": "string", "description": "The exact SQL query that found this discrepancy" }
+                },
+                "required": ["proposal_id", "cell", "old_value", "new_value", "reasoning", "sql"]
+              }
+            }
+          },
+          "required": ["proposals"]
+        }
+        """);
+
     public async Task<RunResult> RunAsync(
         string runId,
         string userPrompt,
@@ -31,11 +62,20 @@ public sealed class AgentRunner(
         string modelId,
         RunStatusCallback? onStatus,
         TokenStreamCallback? onToken,
-        CancellationToken ct)
+        CancellationToken ct,
+        IReadOnlyList<IToolHandler>? perRunTools = null,
+        IReadOnlyList<EngagementFileInfo>? availableFiles = null)
     {
+        // Per-run tools (e.g. ExecuteLedgerQueryTool with the run's DuckDB connection) take
+        // precedence over DI-injected tools; this allows the controller to wire the correct
+        // connection without breaking the AgentRunner's testability via constructor injection.
+        var effectiveTools = perRunTools is { Count: > 0 }
+            ? perRunTools.ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase)
+            : _tools;
+
         var messages = new List<LlmMessage>
         {
-            new("user", BuildUserMessage(userPrompt, selectionSchema))
+            new("user", BuildUserMessage(userPrompt, selectionSchema, availableFiles))
         };
 
         var trace = new List<ToolCallTrace>();
@@ -52,7 +92,8 @@ public sealed class AgentRunner(
             try
             {
                 turn = await gateway.CompleteAsync(
-                    new LlmRequest(SystemPromptText, messages, GetToolDefinitions(), modelId), ct);
+                    new LlmRequest(SystemPromptText, messages,
+                        effectiveTools.Values.Select(t => t.Definition).Append(EmitProposalsDefinition).ToList(), modelId), ct);
             }
             catch (LlmUnreachableException ex)
             {
@@ -116,7 +157,7 @@ public sealed class AgentRunner(
                 }
 
                 // R3 per-tool timeout handled by tool itself; wrap with outer timeout
-                if (!_tools.TryGetValue(call.ToolName, out var handler))
+                if (!effectiveTools.TryGetValue(call.ToolName, out var handler))
                 {
                     toolResultMessages.Add($"Unknown tool: {call.ToolName}");
                     consecutiveToolFailures++;
@@ -177,10 +218,8 @@ public sealed class AgentRunner(
             "Reached maximum step limit.", totalUsage, trace, SystemPromptHash);
     }
 
-    IReadOnlyList<ToolDefinition> GetToolDefinitions() =>
-        _tools.Values.Select(t => t.Definition).ToList();
-
-    static string BuildUserMessage(string prompt, SelectionSchema schema)
+    static string BuildUserMessage(string prompt, SelectionSchema schema,
+        IReadOnlyList<EngagementFileInfo>? availableFiles)
     {
         var sb = new StringBuilder();
         sb.AppendLine(prompt);
@@ -191,10 +230,19 @@ public sealed class AgentRunner(
         sb.AppendLine($"- Range: {schema.RangeA1}");
         sb.AppendLine($"- Rows: {schema.RowCount}");
         sb.AppendLine("- Columns:");
+        sb.AppendLine("  - `_row_num` (INTEGER) — Excel row number for this row; use it to build cell addresses for proposals (e.g. column D row 7 → cell \"D7\")");
         foreach (var col in schema.Columns)
         {
             var unp = col.UnparseableCount > 0 ? $" ({col.UnparseableCount} unparseable)" : "";
             sb.AppendLine($"  - `{col.Name}` ({col.InferredType}) [col {col.ColumnLetter}]{unp}");
+        }
+
+        if (availableFiles is { Count: > 0 })
+        {
+            sb.AppendLine();
+            sb.AppendLine("**Available engagement files** (read via `read_csv_auto('<filename>')`; use these exact column names — do not invent columns):");
+            foreach (var f in availableFiles)
+                sb.AppendLine($"  - `{f.FileName}` — columns: {string.Join(", ", f.Columns)}");
         }
         return sb.ToString();
     }

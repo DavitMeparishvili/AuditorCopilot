@@ -5,6 +5,8 @@ public sealed class LlmOptions
     public string Provider { get; set; } = "anthropic";
     public string ModelId { get; set; } = "claude-sonnet-4-6";
     public int TimeoutSeconds { get; set; } = 60;
+    /// <summary>Max backoff retries on transient LLM errors (429/503/5xx) before failing.</summary>
+    public int MaxRateLimitRetries { get; set; } = 4;
     public Dictionary<string, ModelPricing> Pricing { get; set; } = new();
 }
 

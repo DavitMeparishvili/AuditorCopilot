@@ -23,6 +23,9 @@ public sealed record SelectionData(
 
 public sealed record ColumnInfo(string Name, string OriginalHeader, string ColumnLetter, string InferredType, int UnparseableCount);
 
+/// <summary>A CSV file available in the engagement folder, with its inferred column names.</summary>
+public sealed record EngagementFileInfo(string FileName, IReadOnlyList<string> Columns);
+
 public sealed record SelectionSchema(
     IReadOnlyList<ColumnInfo> Columns,
     int RowCount,

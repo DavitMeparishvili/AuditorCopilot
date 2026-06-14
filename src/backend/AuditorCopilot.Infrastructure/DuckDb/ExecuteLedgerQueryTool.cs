@@ -68,7 +68,11 @@ public sealed class ExecuteLedgerQueryTool : IToolHandler
         try
         {
             using var cmd = _conn.CreateCommand();
-            cmd.CommandText = $"SET statement_timeout={_options.StatementTimeoutSeconds * 1000}; {guardedSql}";
+            // DuckDB has no `statement_timeout` config parameter (that's PostgreSQL) —
+            // setting it throws "unrecognized configuration parameter". Query-time
+            // protection is the C#-level outer task timeout (rail R3); run the
+            // guarded SQL directly. A DuckDB-native interrupt watchdog is a follow-up.
+            cmd.CommandText = guardedSql;
 
             var columns = new List<string>();
             var rows = new List<List<object?>>();
