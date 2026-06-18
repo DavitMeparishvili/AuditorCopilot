@@ -114,6 +114,61 @@ public sealed class AuditStore : IDisposable
         }
     }
 
+    /// <summary>True if any audit entry exists for this run (e.g. run_started). Used by tie-out.</summary>
+    public bool RunExists(string runId)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM audit_log WHERE run_id=@rid LIMIT 1";
+            cmd.Parameters.AddWithValue("@rid", runId);
+            return cmd.ExecuteScalar() is not null;
+        }
+    }
+
+    /// <summary>
+    /// Reads (old_value, new_value) for every approved proposal in a run (§4.7, D28): joins
+    /// the 'decision' rows with status='approved' to their originating 'proposal_emitted' row
+    /// for the old value, using the written value as the new value.
+    /// </summary>
+    public IReadOnlyList<Core.Reconciliation.ApprovedProposalSummary> ReadApprovedProposals(string runId)
+    {
+        lock (_lock)
+        {
+            // old value comes from proposal_emitted; new value is the written value at decision time.
+            var emittedOld = new Dictionary<string, string>(StringComparer.Ordinal);
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText =
+                    "SELECT proposal_id, old_value FROM audit_log WHERE run_id=@rid AND entry_type='proposal_emitted'";
+                cmd.Parameters.AddWithValue("@rid", runId);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    if (!r.IsDBNull(0))
+                        emittedOld[r.GetString(0)] = r.IsDBNull(1) ? "" : r.GetString(1);
+                }
+            }
+
+            var result = new List<Core.Reconciliation.ApprovedProposalSummary>();
+            using (var cmd = _conn.CreateCommand())
+            {
+                cmd.CommandText =
+                    "SELECT proposal_id, new_value FROM audit_log WHERE run_id=@rid AND entry_type='decision' AND status='approved' ORDER BY seq";
+                cmd.Parameters.AddWithValue("@rid", runId);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    var pid = r.IsDBNull(0) ? "" : r.GetString(0);
+                    var newValue = r.IsDBNull(1) ? "" : r.GetString(1);
+                    var oldValue = emittedOld.GetValueOrDefault(pid, "0");
+                    result.Add(new Core.Reconciliation.ApprovedProposalSummary(oldValue, newValue));
+                }
+            }
+            return result;
+        }
+    }
+
     public bool VerifyChain()
     {
         lock (_lock)

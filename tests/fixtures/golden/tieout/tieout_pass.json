@@ -1,0 +1,9 @@
+{
+  "_comment": "Ledger == bank, no reconciling deltas → ties, unexplained 0.",
+  "ledger": "47250.00",
+  "bank": "47250.00",
+  "proposed_deltas": [],
+  "wp_total": "47250.00",
+  "materiality": null,
+  "expect": { "arithmetic_ties_out": true, "unexplained": "0.00", "above_materiality": false, "wp_status": "verified" }
+}

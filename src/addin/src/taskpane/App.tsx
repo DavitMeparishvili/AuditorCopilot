@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { getBootstrap, getHealth } from '../api/client';
+import { getBootstrap, getHealth, listFiles } from '../api/client';
 import { connectSignalR } from '../api/signalr';
 import { useStore } from '../store/useStore';
 import { StatusBar } from './StatusBar';
 import { ChatPanel } from './ChatPanel';
 import { ProposalList } from './ProposalList';
 import { ErrorBanner } from './ErrorBanner';
+import { SourceDocumentList } from './SourceDocumentList';
+import { TieOutCard } from './TieOutCard';
 
 const styles: Record<string, React.CSSProperties> = {
   root: { display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' },
@@ -34,6 +36,11 @@ export default function App() {
     setProposals,
     setError,
     setTokenUsage,
+    setSourceFiles,
+    upsertSourceFile,
+    removeSourceFile,
+    setTieOut,
+    sourceFiles,
     lastError,
   } = useStore();
 
@@ -60,6 +67,9 @@ export default function App() {
     pollHealth();
     const interval = setInterval(pollHealth, 15_000);
 
+    // Load registered source files (Phase 2)
+    listFiles().then(setSourceFiles).catch(() => { /* backend may be down; health poll surfaces it */ });
+
     // Connect SignalR
     connectSignalR({
       onLockChanged: (busy, runId) => setBusy(busy, runId),
@@ -83,6 +93,9 @@ export default function App() {
           setError(message ?? 'Run failed');
         }
       },
+      onFileRegistered: (file) => upsertSourceFile(file),
+      onFileRemoved: (id) => removeSourceFile(id),
+      onTieoutCompleted: (_runId, result) => setTieOut(result),
     }).catch(() => {
       setBackendReachable(false);
     });
@@ -103,9 +116,12 @@ export default function App() {
     );
   }
 
+  const hasReconFiles = sourceFiles.some((f) => f.kind === 'ledger') && sourceFiles.some((f) => f.kind === 'bank');
+
   return (
     <div style={styles.root}>
       <StatusBar />
+      <SourceDocumentList />
       <div style={styles.body}>
         {lastError && (
           <ErrorBanner
@@ -115,6 +131,7 @@ export default function App() {
         )}
         <ChatPanel />
         <ProposalList />
+        {hasReconFiles && <TieOutCard />}
       </div>
     </div>
   );

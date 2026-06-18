@@ -1,0 +1,9 @@
+{
+  "_comment": "Approved +500 delta leaves $100 unexplained (47000 + 500 - 47600), above the $50 materiality threshold → flags.",
+  "ledger": "47000.00",
+  "bank": "47600.00",
+  "proposed_deltas": ["500.00"],
+  "wp_total": null,
+  "materiality": "50.00",
+  "expect": { "arithmetic_ties_out": false, "unexplained": "-100.00", "above_materiality": true, "wp_status": "unverified" }
+}

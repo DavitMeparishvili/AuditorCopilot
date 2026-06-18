@@ -1112,7 +1112,8 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 
 ---
 
-### Phase 2 — Vertical A: Reconciliation (size: M)
+### Phase 2 — Vertical A: Reconciliation (size: M) ✅ **Complete**
+**Status:** Implemented per `specs/PHASE_2_RECONCILIATION.md`. Backend + add-in done and tested (Core/Infra/Backend suites + add-in jest green); ADR-002 records the in-task decisions. Manual desktop-Excel E2E (Windows/Mac) is checklisted in `specs/PHASE_2_E2E_RESULTS.md`.
 **Goal:** turn the single-cell loop into real reconciliation across files. Builds directly on Phase 1.
 1. Multi-file DuckDB: `JOIN` ledger ↔ bank CSV read directly from disk (§6.5).
 2. Source-document registry: backend tracks added files + their paths (no indexing yet — these are structured).
@@ -1123,6 +1124,13 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 **Tests (§17):** golden-dataset reconciliation tests (multi-file JOIN → known variances); tie-out tests — planted *unexplained* imbalance flags the session, while planted *legitimate* reconciling items (deposits in transit, outstanding checks) pass; accounting-format normalization tests (`(1,234.56)`, decimal commas, footer rows — §8.2 M2); matching-confidence threshold tests (known false-positive/negative fixtures).
 
 **Definition of done:** reconcile a 2-file engagement, approve a batch, and the tie-out check passes (or correctly flags a planted imbalance).
+
+**Contract notes for Phase 3 (OpenXML) to reuse:**
+- **Source-file registry** (`SourceFileRegistry`, `source_files` table) — Phase 3 registers the AR/AP aging file and a `.docx` template the same way (`POST /api/files`); add `template` to the `kind` set if a typed kind is wanted. `SchemaInspector` already returns column schema for the agent.
+- **Versioned migrations** (`MigrationRunner`, `schema_migrations`) — Phase 3 adds a `generated_documents` table as migration v2 (append-only; never edit a shipped migration).
+- **Audit log** — Phase 3 appends a `document_generated` entry type (run_id, account, output path, template hash), participating in the existing hash chain exactly like `proposal_emitted` / `run_tie_out`.
+- **Config validation-on-start** pattern (`ReconciliationOptions`/`MatchingOptions`/`FilesOptions`) — Phase 3 adds a `Letters` options class the same way.
+- **SqlGuard** — the materiality query reuses the guarded, normalize_amount-enabled read path unchanged.
 
 ---
 

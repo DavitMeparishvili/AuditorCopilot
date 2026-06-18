@@ -1,0 +1,9 @@
+{
+  "_comment": "Ledger != bank, but an approved +500 reconciling delta bridges the gap (47000 + 500 = 47500) → ties.",
+  "ledger": "47000.00",
+  "bank": "47500.00",
+  "proposed_deltas": ["500.00"],
+  "wp_total": "47000.00",
+  "materiality": null,
+  "expect": { "arithmetic_ties_out": true, "unexplained": "0.00", "above_materiality": false, "wp_status": "verified" }
+}

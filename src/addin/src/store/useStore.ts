@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { CardStatus, Proposal, TokenUsage } from '../types';
+import type { CardStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
 
 export interface StatusMessage {
   id: string;
@@ -18,6 +18,10 @@ interface AppState {
   cardStatuses: Record<string, CardStatus>;
   lastError: string | null;
   tokenUsage: TokenUsage | null;
+  // Phase 2
+  sourceFiles: SourceFile[];
+  tieOut: TieOutResult | null;
+  bulkProgress: { done: number; total: number } | null;
 
   setBackendReachable: (v: boolean) => void;
   setLlmOnline: (v: boolean) => void;
@@ -28,6 +32,12 @@ interface AppState {
   setCardStatus: (proposalId: string, status: CardStatus) => void;
   setError: (error: string | null) => void;
   setTokenUsage: (usage: TokenUsage | null) => void;
+  // Phase 2
+  setSourceFiles: (files: SourceFile[]) => void;
+  upsertSourceFile: (file: SourceFile) => void;
+  removeSourceFile: (id: string) => void;
+  setTieOut: (result: TieOutResult | null) => void;
+  setBulkProgress: (p: { done: number; total: number } | null) => void;
   resetRun: () => void;
 }
 
@@ -44,6 +54,9 @@ export const useStore = create<AppState>((set) => ({
   cardStatuses: {},
   lastError: null,
   tokenUsage: null,
+  sourceFiles: [],
+  tieOut: null,
+  bulkProgress: null,
 
   setBackendReachable: (v) => set({ backendReachable: v }),
   setLlmOnline: (v) => set({ llmOnline: v }),
@@ -58,5 +71,14 @@ export const useStore = create<AppState>((set) => ({
     set((s) => ({ cardStatuses: { ...s.cardStatuses, [proposalId]: status } })),
   setError: (error) => set({ lastError: error }),
   setTokenUsage: (usage) => set({ tokenUsage: usage }),
-  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null }),
+  setSourceFiles: (files) => set({ sourceFiles: files }),
+  upsertSourceFile: (file) =>
+    set((s) => {
+      const others = s.sourceFiles.filter((f) => f.id !== file.id && f.filePath !== file.filePath);
+      return { sourceFiles: [...others, file] };
+    }),
+  removeSourceFile: (id) => set((s) => ({ sourceFiles: s.sourceFiles.filter((f) => f.id !== id) })),
+  setTieOut: (result) => set({ tieOut: result }),
+  setBulkProgress: (p) => set({ bulkProgress: p }),
+  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null, tieOut: null, bulkProgress: null }),
 }));

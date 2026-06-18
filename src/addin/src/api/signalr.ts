@@ -1,6 +1,6 @@
 import * as signalR from '@microsoft/signalr';
-import { getBootstrap } from './client';
-import type { Proposal, TokenUsage } from '../types';
+import { getBootstrap, mapFile, mapTieOut } from './client';
+import type { Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
 
 export interface SignalRHandlers {
   onRunStarted?: (runId: string) => void;
@@ -10,6 +10,10 @@ export interface SignalRHandlers {
   onRunCompleted?: (runId: string, terminalState: string, message?: string, usage?: TokenUsage) => void;
   onRunFailed?: (runId: string, code: string, message: string) => void;
   onLockChanged?: (busy: boolean, activeRunId: string | null) => void;
+  // Phase 2
+  onFileRegistered?: (file: SourceFile) => void;
+  onFileRemoved?: (id: string) => void;
+  onTieoutCompleted?: (runId: string, result: TieOutResult) => void;
 }
 
 export async function connectSignalR(handlers: SignalRHandlers): Promise<signalR.HubConnection> {
@@ -43,6 +47,15 @@ export async function connectSignalR(handlers: SignalRHandlers): Promise<signalR
   if (handlers.onLockChanged)
     connection.on('lockChanged', (d: { busy: boolean; activeRunId?: string }) =>
       handlers.onLockChanged!(d.busy, d.activeRunId ?? null));
+
+  if (handlers.onFileRegistered)
+    connection.on('fileRegistered', (d: { file: Parameters<typeof mapFile>[0] }) =>
+      handlers.onFileRegistered!(mapFile(d.file)));
+  if (handlers.onFileRemoved)
+    connection.on('fileRemoved', (d: { id: string }) => handlers.onFileRemoved!(d.id));
+  if (handlers.onTieoutCompleted)
+    connection.on('tieoutCompleted', (d: { runId: string; result: Parameters<typeof mapTieOut>[0] }) =>
+      handlers.onTieoutCompleted!(d.runId, mapTieOut(d.result)));
 
   await connection.start();
   return connection;

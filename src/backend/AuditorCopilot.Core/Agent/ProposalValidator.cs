@@ -1,11 +1,18 @@
 using System.Text.Json;
+using AuditorCopilot.Core.Matching;
 using AuditorCopilot.Core.Models;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace AuditorCopilot.Core.Agent;
 
-public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProposalValidator
+public sealed class ProposalValidator(
+    ILogger<ProposalValidator> logger,
+    IOptions<MatchingOptions>? matchingOptions = null) : IProposalValidator
 {
+    // Phase 2 (§4.5): fuzzy proposals below this confidence are rejected so they never reach the UI.
+    readonly double _fuzzyThreshold = matchingOptions?.Value.FuzzyThreshold ?? 0.80;
+
     public (IReadOnlyList<Proposal> Proposals, IReadOnlyList<ProposalValidationError> Errors) Validate(
         string runId,
         string emitProposalsArgumentsJson,
@@ -42,7 +49,7 @@ public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProp
         foreach (var el in proposalsEl.EnumerateArray())
         {
             var id = el.TryGetProperty("proposal_id", out var pidEl) ? pidEl.GetString() ?? "" : Guid.NewGuid().ToString();
-            var errs = ValidateSingle(id, el, selectionSchema, executedSql, runId);
+            var errs = ValidateSingle(id, el, selectionSchema, executedSql, runId, _fuzzyThreshold);
             if (errs.Count > 0)
             {
                 errors.AddRange(errs);
@@ -56,9 +63,20 @@ public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProp
     }
 
     static List<ProposalValidationError> ValidateSingle(
-        string id, JsonElement el, SelectionSchema schema, HashSet<string> executedSql, string runId)
+        string id, JsonElement el, SelectionSchema schema, HashSet<string> executedSql, string runId,
+        double fuzzyThreshold)
     {
         var errs = new List<ProposalValidationError>();
+
+        // Phase 2 (§4.5): a fuzzy-matched proposal below the configured threshold is rejected so
+        // it never reaches the UI (DoD 5).
+        if (el.TryGetProperty("match_confidence", out var mcEl) && mcEl.ValueKind == JsonValueKind.Number)
+        {
+            var confidence = mcEl.GetDouble();
+            if (confidence < fuzzyThreshold)
+                errs.Add(new(id, "FUZZY_BELOW_THRESHOLD",
+                    $"match_confidence {confidence:0.##} is below the configured threshold {fuzzyThreshold:0.##}"));
+        }
 
         // Flat format: cell = A1 address; workbook+sheet injected from schema.
         if (!el.TryGetProperty("cell", out var cellEl) || string.IsNullOrWhiteSpace(cellEl.GetString()))
@@ -94,9 +112,15 @@ public sealed class ProposalValidator(ILogger<ProposalValidator> logger) : IProp
         var target = new ProposalTarget(schema.Workbook, schema.Sheet, cell);
 
         var sql = el.TryGetProperty("sql", out var sqlEl) ? sqlEl.GetString() ?? "" : "";
+
+        double? matchConfidence = el.TryGetProperty("match_confidence", out var mcEl) && mcEl.ValueKind == JsonValueKind.Number
+            ? mcEl.GetDouble() : null;
+        string? matchedOn = el.TryGetProperty("matched_on", out var moEl) && moEl.ValueKind == JsonValueKind.String
+            ? moEl.GetString() : null;
+
         var citations = new List<Citation>
         {
-            new("data", Data: new CitationData("", "", sql, ""))
+            new("data", Data: new CitationData("", "", sql, "", matchConfidence, matchedOn))
         };
 
         return new Proposal(

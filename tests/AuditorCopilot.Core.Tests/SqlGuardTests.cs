@@ -155,4 +155,73 @@ public sealed class SqlGuardTests
         // The returned SQL is what gets executed — must include the LIMIT enforcement
         Assert.Contains("LIMIT", result, StringComparison.OrdinalIgnoreCase);
     }
+
+    // ── Phase 2 (T-212): read_xlsx / read_parquet / multi-source / rejected functions ──
+
+    [Fact]
+    public void AcceptsReadXlsxUnderRoot()
+    {
+        var file = Path.Combine(_root, "ledger.xlsx");
+        var result = _guard.Guard($"SELECT * FROM read_xlsx('{file}')");
+        Assert.NotNull(result);
+    }
+
+    [Fact]
+    public void AcceptsReadXlsxWithSheetArg()
+    {
+        var file = Path.Combine(_root, "ledger.xlsx");
+        var result = _guard.Guard($"SELECT * FROM read_xlsx('{file}', sheet='Sheet1')");
+        Assert.NotNull(result);
+    }
+
+    [Fact]
+    public void RejectsReadXlsxOutsideRoot() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT * FROM read_xlsx('C:/Windows/secret.xlsx')"));
+
+    [Fact]
+    public void AcceptsReadParquetUnderRoot()
+    {
+        var file = Path.Combine(_root, "data.parquet");
+        Assert.NotNull(_guard.Guard($"SELECT * FROM read_parquet('{file}')"));
+    }
+
+    [Theory]
+    [InlineData("SELECT * FROM read_json('data.json')")]
+    [InlineData("SELECT * FROM read_json_auto('data.json')")]
+    [InlineData("SELECT * FROM read_ndjson('data.json')")]
+    public void RejectsDisallowedReadFunctions(string sql) =>
+        Assert.Throws<SqlGuardException>(() => _guard.Guard(sql));
+
+    [Fact]
+    public void AcceptsMultiSourceCteJoinUnderRoot()
+    {
+        File.WriteAllText(Path.Combine(_root, "ledger.csv"), "reference,amount\nR1,1");
+        File.WriteAllText(Path.Combine(_root, "bank.csv"), "reference,amount\nR1,1");
+        var sql = """
+            WITH l AS (SELECT * FROM read_csv_auto('ledger.csv')),
+                 b AS (SELECT * FROM read_csv_auto('bank.csv'))
+            SELECT l.reference FROM l JOIN b ON l.reference = b.reference
+            """;
+        var result = _guard.Guard(sql);
+        // both relative paths rewritten under root
+        Assert.Contains(_root.Replace('\\', '/'), result);
+    }
+
+    [Fact]
+    public void RejectsJoinWithOnePathOutsideRoot()
+    {
+        File.WriteAllText(Path.Combine(_root, "ledger.csv"), "reference\nR1");
+        var sql = """
+            SELECT l.reference
+            FROM read_csv_auto('ledger.csv') l
+            JOIN read_csv_auto('/etc/passwd') b ON l.reference = b.reference
+            """;
+        Assert.Throws<SqlGuardException>(() => _guard.Guard(sql));
+    }
+
+    [Fact]
+    public void RejectsRemoteUriPath() =>
+        Assert.Throws<SqlGuardException>(() =>
+            _guard.Guard("SELECT * FROM read_parquet('s3://bucket/data.parquet')"));
 }

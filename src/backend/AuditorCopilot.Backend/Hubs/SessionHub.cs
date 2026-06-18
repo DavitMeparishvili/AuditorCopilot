@@ -16,4 +16,9 @@ public static class SessionHubEvents
     public const string RunCompleted = "runCompleted";
     public const string RunFailed = "runFailed";
     public const string LockChanged = "lockChanged";
+
+    // Phase 2 (§4.8)
+    public const string FileRegistered = "fileRegistered";
+    public const string FileRemoved = "fileRemoved";
+    public const string TieoutCompleted = "tieoutCompleted";
 }

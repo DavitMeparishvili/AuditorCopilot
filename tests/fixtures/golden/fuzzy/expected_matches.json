@@ -1,0 +1,26 @@
+{
+  "_comment": "Ground truth for the token-set Jaccard fuzzy matcher (threshold 0.80). 15 above-threshold matches + 5 below. confidence tolerance ±0.02 in tests. matched_value is asserted only for above-threshold entries.",
+  "threshold": 0.80,
+  "expected": [
+    { "query": "Acme Corp",                    "matched_value": "ACME CORP",                "confidence": 1.0,    "above": true },
+    { "query": "Beta LLC",                      "matched_value": "beta, llc",                "confidence": 1.0,    "above": true },
+    { "query": "Gamma Inc",                     "matched_value": "Gamma Inc.",               "confidence": 1.0,    "above": true },
+    { "query": "Delta Co",                      "matched_value": "DELTA CO",                 "confidence": 1.0,    "above": true },
+    { "query": "Epsilon Ltd",                   "matched_value": "epsilon ltd",              "confidence": 1.0,    "above": true },
+    { "query": "Zeta Corporation",              "matched_value": "zeta corporation",        "confidence": 1.0,    "above": true },
+    { "query": "Omega Systems Inc",             "matched_value": "Omega Systems Inc",        "confidence": 1.0,    "above": true },
+    { "query": "Sigma Tech",                    "matched_value": "sigma tech",               "confidence": 1.0,    "above": true },
+    { "query": "Northwind Traders",             "matched_value": "Northwind Traders",        "confidence": 1.0,    "above": true },
+    { "query": "Globex Corporation",            "matched_value": "globex corporation",      "confidence": 1.0,    "above": true },
+    { "query": "Acme Corp Holdings",            "matched_value": "Holdings Acme Corp",       "confidence": 1.0,    "above": true },
+    { "query": "Initech Software",              "matched_value": "Initech Software",         "confidence": 1.0,    "above": true },
+    { "query": "First National Bank of Texas",  "matched_value": "First National Bank Texas","confidence": 0.80,   "above": true },
+    { "query": "Umbrella Corp",                 "matched_value": "Umbrella Corp",            "confidence": 1.0,    "above": true },
+    { "query": "Wayne Enterprises Group",       "matched_value": "Enterprises Wayne Group",  "confidence": 1.0,    "above": true },
+    { "query": "Smithe Ltd",                    "matched_value": null,                       "confidence": 0.3333, "above": false },
+    { "query": "TechVen",                       "matched_value": null,                       "confidence": 0.0,    "above": false },
+    { "query": "Apple",                         "matched_value": null,                       "confidence": 0.0,    "above": false },
+    { "query": "Soylent Green Co",              "matched_value": null,                       "confidence": 0.25,   "above": false },
+    { "query": "Stark Industries",              "matched_value": null,                       "confidence": 0.3333, "above": false }
+  ]
+}

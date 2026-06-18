@@ -17,8 +17,10 @@ public sealed class AgentRunner(
     IOptions<AgentOptions> options,
     ILogger<AgentRunner> logger)
 {
-    static readonly string SystemPromptText = LoadSystemPrompt();
-    static readonly string SystemPromptHash = ComputeHash(SystemPromptText);
+    static readonly string Phase1PromptText = LoadPrompt("agent-system.md", FallbackSystemPrompt);
+    static readonly string Phase1PromptHash = ComputeHash(Phase1PromptText);
+    // Phase 2 prompt carries a {{registeredFilesSummary}} placeholder substituted per-run.
+    static readonly string Phase2PromptTemplate = LoadPrompt("agent-system-v2.md", FallbackSystemPrompt);
 
     readonly AgentOptions _options = options.Value;
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
@@ -45,7 +47,9 @@ public sealed class AgentRunner(
                   "old_value":   { "type": "string", "description": "Current cell value (exact)" },
                   "new_value":   { "type": "string", "description": "Corrected value" },
                   "reasoning":   { "type": "string", "description": "Why this change is needed" },
-                  "sql":         { "type": "string", "description": "The exact SQL query that found this discrepancy" }
+                  "sql":         { "type": "string", "description": "The exact SQL query that found this discrepancy" },
+                  "match_confidence": { "type": "number", "description": "Optional: for fuzzy-matched proposals, the confidence (0.0–1.0) returned by find_fuzzy_matches. Must be at or above the configured threshold." },
+                  "matched_on":       { "type": "string", "description": "Optional: the column matched on (e.g. 'vendor') when match_confidence is set" }
                 },
                 "required": ["proposal_id", "cell", "old_value", "new_value", "reasoning", "sql"]
               }
@@ -64,7 +68,8 @@ public sealed class AgentRunner(
         TokenStreamCallback? onToken,
         CancellationToken ct,
         IReadOnlyList<IToolHandler>? perRunTools = null,
-        IReadOnlyList<EngagementFileInfo>? availableFiles = null)
+        IReadOnlyList<EngagementFileInfo>? availableFiles = null,
+        string? registeredFilesSummary = null)
     {
         // Per-run tools (e.g. ExecuteLedgerQueryTool with the run's DuckDB connection) take
         // precedence over DI-injected tools; this allows the controller to wire the correct
@@ -72,6 +77,21 @@ public sealed class AgentRunner(
         var effectiveTools = perRunTools is { Count: > 0 }
             ? perRunTools.ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase)
             : _tools;
+
+        // Phase 2: when a registered-file summary is supplied, use the v2 prompt with the summary
+        // substituted in, and hash the substituted text — so the prompt hash changes when the
+        // registered files change (T-241 determinism check). Phase 1 uses the static prompt.
+        string systemPromptText, systemPromptHash;
+        if (registeredFilesSummary is not null)
+        {
+            systemPromptText = Phase2PromptTemplate.Replace("{{registeredFilesSummary}}", registeredFilesSummary);
+            systemPromptHash = ComputeHash(systemPromptText);
+        }
+        else
+        {
+            systemPromptText = Phase1PromptText;
+            systemPromptHash = Phase1PromptHash;
+        }
 
         var messages = new List<LlmMessage>
         {
@@ -92,14 +112,14 @@ public sealed class AgentRunner(
             try
             {
                 turn = await gateway.CompleteAsync(
-                    new LlmRequest(SystemPromptText, messages,
+                    new LlmRequest(systemPromptText, messages,
                         effectiveTools.Values.Select(t => t.Definition).Append(EmitProposalsDefinition).ToList(), modelId), ct);
             }
             catch (LlmUnreachableException ex)
             {
                 logger.LogError(ex, "LLM unreachable on run {RunId}", runId);
                 return new RunResult(runId, RunStatus.FailedLlmUnreachable, null,
-                    ex.Message, totalUsage, trace, SystemPromptHash);
+                    ex.Message, totalUsage, trace, systemPromptHash);
             }
 
             totalUsage += turn.Usage;
@@ -110,7 +130,7 @@ public sealed class AgentRunner(
                 if (onToken != null && turn.Text is { Length: > 0 })
                     await onToken(turn.Text, ct);
                 return new RunResult(runId, RunStatus.CompletedWithMessage, null,
-                    turn.Text, totalUsage, trace, SystemPromptHash);
+                    turn.Text, totalUsage, trace, systemPromptHash);
             }
 
             // Process tool calls
@@ -127,7 +147,7 @@ public sealed class AgentRunner(
                 {
                     logger.LogWarning("Run {RunId}: repeat detected for {Tool}", runId, call.ToolName);
                     return new RunResult(runId, RunStatus.HaltedLoopDetected, null,
-                        $"Repeated call to {call.ToolName} detected.", totalUsage, trace, SystemPromptHash);
+                        $"Repeated call to {call.ToolName} detected.", totalUsage, trace, systemPromptHash);
                 }
 
                 if (call.ToolName.Equals("emit_proposals", StringComparison.OrdinalIgnoreCase))
@@ -141,7 +161,7 @@ public sealed class AgentRunner(
                         if (repromptCount >= _options.RepromptCap)
                         {
                             return new RunResult(runId, RunStatus.HaltedMalformedOutput, null,
-                                "Proposal validation failed after max re-prompts.", totalUsage, trace, SystemPromptHash);
+                                "Proposal validation failed after max re-prompts.", totalUsage, trace, systemPromptHash);
                         }
                         repromptCount++;
                         var errorMsg = JsonSerializer.Serialize(errors);
@@ -153,7 +173,7 @@ public sealed class AgentRunner(
                     }
 
                     return new RunResult(runId, RunStatus.ProposalsReady, proposals, null,
-                        totalUsage, trace, SystemPromptHash);
+                        totalUsage, trace, systemPromptHash);
                 }
 
                 // R3 per-tool timeout handled by tool itself; wrap with outer timeout
@@ -202,7 +222,7 @@ public sealed class AgentRunner(
                 if (consecutiveToolFailures >= 2)
                 {
                     return new RunResult(runId, RunStatus.HaltedToolFailure, null,
-                        "Two consecutive tool failures.", totalUsage, trace, SystemPromptHash);
+                        "Two consecutive tool failures.", totalUsage, trace, systemPromptHash);
                 }
             }
 
@@ -215,7 +235,7 @@ public sealed class AgentRunner(
         // R1: step limit
         logger.LogWarning("Run {RunId}: step limit reached", runId);
         return new RunResult(runId, RunStatus.HaltedStepLimit, null,
-            "Reached maximum step limit.", totalUsage, trace, SystemPromptHash);
+            "Reached maximum step limit.", totalUsage, trace, systemPromptHash);
     }
 
     static string BuildUserMessage(string prompt, SelectionSchema schema,
@@ -247,19 +267,19 @@ public sealed class AgentRunner(
         return sb.ToString();
     }
 
-    static string LoadSystemPrompt()
+    static string LoadPrompt(string fileName, string fallback)
     {
-        // Embedded as a file in the assembly; fall back to inline if not found
+        // Embedded as a file in the assembly; fall back to inline if not found.
         var asm = typeof(AgentRunner).Assembly;
         var resource = asm.GetManifestResourceNames()
-            .FirstOrDefault(n => n.EndsWith("agent-system.md", StringComparison.OrdinalIgnoreCase));
+            .FirstOrDefault(n => n.EndsWith("." + fileName, StringComparison.OrdinalIgnoreCase));
         if (resource != null)
         {
             using var stream = asm.GetManifestResourceStream(resource)!;
             using var reader = new StreamReader(stream);
             return reader.ReadToEnd();
         }
-        return FallbackSystemPrompt;
+        return fallback;
     }
 
     static string ComputeHash(string text)

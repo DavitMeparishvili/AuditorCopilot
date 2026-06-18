@@ -91,3 +91,25 @@ describe('DiffCard — jump to cell', () => {
     });
   });
 });
+
+describe('DiffCard — confidence badge (Phase 2)', () => {
+  const fuzzy = (conf: number): Proposal => ({
+    ...PROPOSAL,
+    citations: [{ kind: 'data', file: 'invoices.csv', fullPath: '/x', sql: 'SELECT 1', rowRange: 'row 1', matchConfidence: conf, matchedOn: 'vendor' }],
+  });
+
+  it('renders a yellow badge below 0.90', () => {
+    render(<DiffCard proposal={fuzzy(0.87)} status="pending" />);
+    expect(screen.getByTestId('confidence-badge').textContent).toBe('87% match');
+  });
+
+  it('renders a green badge at or above 0.90', () => {
+    render(<DiffCard proposal={fuzzy(0.95)} status="pending" />);
+    expect(screen.getByTestId('confidence-badge').textContent).toBe('95% match');
+  });
+
+  it('renders no badge without match_confidence', () => {
+    render(<DiffCard proposal={PROPOSAL} status="pending" />);
+    expect(screen.queryByTestId('confidence-badge')).toBeNull();
+  });
+});

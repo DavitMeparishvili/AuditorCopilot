@@ -14,7 +14,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 12,
     color: '#323130',
   },
-  row: { display: 'flex', gap: 6, alignItems: 'flex-end' },
+  row: { display: 'flex', gap: 6, alignItems: 'flex-end', flexShrink: 0 },
   textarea: {
     flex: 1,
     resize: 'none',
@@ -46,9 +46,11 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 12,
     alignSelf: 'flex-end',
   },
-  headers: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 },
+  headers: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexShrink: 0 },
   narration: {
     minHeight: 20,
+    maxHeight: 160,
+    overflowY: 'auto',
     color: '#605E5C',
     fontSize: 12,
     fontStyle: 'italic',

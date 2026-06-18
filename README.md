@@ -76,6 +76,44 @@ dotnet run --project src/backend/AuditorCopilot.Backend
 
 ---
 
+## Phase 2 — Reconciliation (multi-file + tie-out)
+
+Phase 2 turns the single-cell loop into real cross-file reconciliation: DuckDB JOINs across
+registered files (CSV / XLSX / Parquet), owned fuzzy vendor matching, batch diff cards, bulk
+approve/reject, and a post-reconciliation adjusted-balance tie-out. The LLM still never computes —
+DuckDB does the math and the `normalize_amount` UDF handles accounting formats.
+
+### Registering source files
+
+In the **Source Documents** panel, click **+ Add file**, paste a *full file path* (WebView2 has no
+native file picker in Office), choose its kind (`ledger` / `bank` / `invoice` / `other`), and **Add**.
+Files must be under `Engagement:RootPath`. The registry tracks a content hash and shows a ⚠ stale
+badge when a file changes on disk — re-register to refresh. (API: `POST/GET/DELETE /api/files`.)
+
+### Running a reconciliation
+
+With at least one `ledger` and one `bank` file registered, prompt e.g.
+*"Reconcile the ledger against the bank statement"*. The agent JOINs the files, calls
+`find_fuzzy_matches` for non-exact vendor names, and emits batch proposals. Fuzzy-matched cards show
+a confidence badge (green ≥ 90%, yellow below). Use **Approve all** (stops on the first stale cell)
+or **Reject all**.
+
+### Tie-out
+
+After deciding proposals, the **Reconciliation Tie-Out** card runs an adjusted-balance check:
+`ledger + Σ(explained reconciling items) − bank`, ties within `Reconciliation:RoundingTolerance`,
+and flags an unexplained difference above `Reconciliation:MaterialityThreshold`. Provide a
+working-paper total cell (e.g. `D200`) to verify the WP leg, or **Skip** for an `unverified` result.
+(API: `POST /api/reconciliation/tieout`; both tie-out and `/commit` are exempt from the run-lock.)
+
+Phase 2 config keys (defaults shown): `Reconciliation:RoundingTolerance` `0.01`,
+`Reconciliation:MaterialityThreshold` (unset = unconfigured), `Reconciliation:CurrencyScale` `2`,
+`Matching:FuzzyThreshold` `0.80`, `Files:MaxRegisteredFiles` `50`.
+
+The full demo script is in `specs/PHASE_2_E2E_RESULTS.md`.
+
+---
+
 ## Development workflow
 
 ```bash

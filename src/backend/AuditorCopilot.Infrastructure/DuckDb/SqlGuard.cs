@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using AuditorCopilot.Core.Models;
 
 namespace AuditorCopilot.Infrastructure.DuckDb;
@@ -15,14 +16,45 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
         "PRAGMA", "VACUUM", "CHECKPOINT"
     };
 
+    // Phase 2 (D26): add read_xlsx, read_parquet. read_json/read_json_auto and any other
+    // read_* table function are explicitly rejected (see CheckTableFunctions).
     static readonly HashSet<string> AllowedTableFunctions = new(StringComparer.OrdinalIgnoreCase)
     {
-        "read_csv_auto", "read_csv"
+        "read_csv_auto", "read_csv", "read_xlsx", "read_parquet"
     };
+
+    // Longer names first so read_csv_auto wins over read_csv at the same position.
+    static readonly Regex AllowedFnCall =
+        new(@"\b(read_csv_auto|read_parquet|read_xlsx|read_csv)\s*\(", RegexOptions.IgnoreCase);
+    // Any read_* table-function call — used to reject everything not on the allow-list.
+    static readonly Regex AnyReadFnCall = new(@"\bread_[a-z0-9_]+\s*\(", RegexOptions.IgnoreCase);
 
     readonly string _root = Path.GetFullPath(engagementRootPath)
         .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
         + Path.DirectorySeparatorChar;
+
+    /// <summary>The canonical engagement root (with trailing separator).</summary>
+    public string Root => _root;
+
+    /// <summary>
+    /// Canonicalizes a (possibly relative) path and asserts it is under the engagement root.
+    /// Used by the source-file registry and schema inspector. Throws
+    /// <see cref="UnauthorizedAccessException"/> when the path escapes the root (T-221).
+    /// </summary>
+    public string CanonicalizeUnderRoot(string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+            throw new UnauthorizedAccessException("Empty path");
+        if (rawPath.Contains("://", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException($"Remote/URI paths are not allowed: {rawPath}");
+
+        var full = Path.GetFullPath(rawPath);
+        var comparison = OperatingSystem.IsWindows()
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.StartsWith(_root, comparison))
+            throw new UnauthorizedAccessException($"Path '{rawPath}' is outside the engagement root");
+        return full;
+    }
 
     public string Guard(string sql)
     {
@@ -55,7 +87,12 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
                 throw new SqlGuardException($"Keyword '{kw}' is not allowed");
         }
 
-        // Rule 2 + 3: extract file paths from read_csv_auto / read_csv, validate them,
+        // Rule (D26): reject any read_* table function not on the allow-list (read_json,
+        // read_json_auto, …). Multi-source JOINs/CTEs are allowed — every table-function call
+        // in the parse is checked, not just the top-level FROM.
+        CheckTableFunctions(sql);
+
+        // Rule 2 + 3: extract file paths from every allowed table-function call, validate them,
         // and rewrite relative paths to their engagement-root-anchored absolute form so
         // DuckDB reads the intended file regardless of the process working directory.
         foreach (var path in ExtractFilePaths(sql))
@@ -83,6 +120,10 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
     /// </summary>
     string? ValidateFilePath(string rawPath)
     {
+        // Reject remote/URI schemes (httpfs, s3://, azure://, http(s)://, gs://, …) — D26.
+        if (rawPath.Contains("://", StringComparison.Ordinal))
+            throw new SqlGuardException($"Remote/URI paths are not allowed: {rawPath}");
+
         // Reject UNC paths not under root
         if (rawPath.StartsWith(@"\\", StringComparison.Ordinal) || rawPath.StartsWith("//", StringComparison.Ordinal))
         {
@@ -121,23 +162,32 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
             throw new SqlGuardException($"File path '{original}' is outside the engagement root");
     }
 
+    /// <summary>
+    /// Rejects any <c>read_*</c> table-function call whose name is not on the allow-list
+    /// (read_json, read_json_auto, read_ndjson, …). Walks every call in the SQL.
+    /// </summary>
+    static void CheckTableFunctions(string sql)
+    {
+        foreach (Match m in AnyReadFnCall.Matches(sql))
+        {
+            // strip trailing whitespace and '(' to recover the bare function name
+            var name = m.Value.TrimEnd('(', ' ', '\t', '\r', '\n');
+            if (!AllowedTableFunctions.Contains(name))
+                throw new SqlGuardException($"Table function '{name}' is not allowed");
+        }
+    }
+
+    /// <summary>
+    /// Extracts the first positional string-literal argument (the path) of every allowed
+    /// table-function call, in left-to-right order. Named args like read_xlsx(path, sheet='S')
+    /// are unaffected — only the first literal after '(' is treated as a path.
+    /// </summary>
     static IEnumerable<string> ExtractFilePaths(string sql)
     {
-        // Extract string literals after read_csv_auto or read_csv
-        var i = 0;
-        while (i < sql.Length)
+        foreach (Match m in AllowedFnCall.Matches(sql))
         {
-            var idx = IndexOfAnyFunction(sql, i, out var fnLen);
-            if (idx < 0) break;
-
-            // advance past function name + '('
-            var pos = idx + fnLen;
-            while (pos < sql.Length && sql[pos] == ' ') pos++;
-            if (pos >= sql.Length || sql[pos] != '(') { i = idx + fnLen; continue; }
-            pos++; // skip '('
-            while (pos < sql.Length && sql[pos] == ' ') pos++;
-
-            // read string literal
+            var pos = m.Index + m.Length;       // just past the opening '('
+            while (pos < sql.Length && char.IsWhiteSpace(sql[pos])) pos++;
             if (pos < sql.Length && (sql[pos] == '\'' || sql[pos] == '"'))
             {
                 var quote = sql[pos++];
@@ -145,20 +195,7 @@ public sealed class SqlGuard(string engagementRootPath, int rowCap = 100_000)
                 while (pos < sql.Length && sql[pos] != quote) sb.Append(sql[pos++]);
                 yield return sb.ToString();
             }
-
-            i = idx + fnLen;
         }
-    }
-
-    static int IndexOfAnyFunction(string sql, int start, out int len)
-    {
-        foreach (var fn in AllowedTableFunctions)
-        {
-            var idx = sql.IndexOf(fn, start, StringComparison.OrdinalIgnoreCase);
-            if (idx >= 0) { len = fn.Length; return idx; }
-        }
-        len = 0;
-        return -1;
     }
 
     static string EnforceLimit(string sql, int cap)

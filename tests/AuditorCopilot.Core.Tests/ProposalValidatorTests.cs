@@ -22,6 +22,7 @@ public sealed class ProposalValidatorTests
             "{}",
             50)];
 
+    // Flat emit_proposals schema: cell (A1) + sql at top level; workbook/sheet injected from selection schema.
     string ValidJson(string proposalId = "p1", string oldValue = "5000.00",
         string newValue = "4750.00", string sql = "SELECT 1 FROM selected_range") =>
         JsonSerializer.Serialize(new
@@ -32,15 +33,12 @@ public sealed class ProposalValidatorTests
                 {
                     proposal_id = proposalId,
                     action = "update_cell",
-                    target = new { workbook = "WP.xlsx", sheet = "Recon", cell = "D45" },
+                    cell = "D45",
                     value_kind = "value",
                     old_value = oldValue,
                     new_value = newValue,
                     reasoning = "Bank shows 4750 but ledger shows 5000",
-                    citations = new[]
-                    {
-                        new { kind = "data", file = "bank.csv", full_path = "/root/bank.csv", sql, row_range = "row 19" }
-                    }
+                    sql
                 }
             }
         });
@@ -56,8 +54,9 @@ public sealed class ProposalValidatorTests
     }
 
     [Fact]
-    public void MissingCitationsRejected()
+    public void MissingSqlRejected()
     {
+        // In the flat schema the cited sql IS the citation; omitting it must be rejected.
         var json = JsonSerializer.Serialize(new
         {
             proposals = new[]
@@ -66,42 +65,16 @@ public sealed class ProposalValidatorTests
                 {
                     proposal_id = "p1",
                     action = "update_cell",
-                    target = new { workbook = "WP.xlsx", sheet = "Recon", cell = "D45" },
+                    cell = "D45",
                     value_kind = "value",
                     old_value = "100",
                     new_value = "200",
-                    reasoning = "test",
-                    citations = Array.Empty<object>()
+                    reasoning = "test"
                 }
             }
         });
         var (_, errors) = _validator.Validate(RunId, json, Schema(), []);
-        Assert.Contains(errors, e => e.Code == "MISSING_CITATIONS");
-    }
-
-    [Fact]
-    public void WrongWorkbookRejected()
-    {
-        var sql = "SELECT 1";
-        var json = JsonSerializer.Serialize(new
-        {
-            proposals = new[]
-            {
-                new
-                {
-                    proposal_id = "p1",
-                    action = "update_cell",
-                    target = new { workbook = "OTHER.xlsx", sheet = "Recon", cell = "D45" },
-                    value_kind = "value",
-                    old_value = "100",
-                    new_value = "200",
-                    reasoning = "test",
-                    citations = new[] { new { kind = "data", file = "bank.csv", full_path = "/f", sql, row_range = "1" } }
-                }
-            }
-        });
-        var (_, errors) = _validator.Validate(RunId, json, Schema(), TraceWith(sql));
-        Assert.Contains(errors, e => e.Code == "TARGET_OUTSIDE_SELECTION");
+        Assert.Contains(errors, e => e.Code == "MISSING_SQL");
     }
 
     [Fact]
@@ -117,17 +90,67 @@ public sealed class ProposalValidatorTests
                 {
                     proposal_id = "p1",
                     action = "update_cell",
-                    target = new { workbook = "WP.xlsx", sheet = "Recon", cell = "D45" },
+                    cell = "D45",
                     value_kind = "value",
                     old_value = "100",
                     new_value = "200",
                     reasoning = "test",
-                    citations = new[] { new { kind = "data", file = "bank.csv", full_path = "/f", sql = differentSql, row_range = "1" } }
+                    sql = differentSql
                 }
             }
         });
         var (_, errors) = _validator.Validate(RunId, json, Schema(), TraceWith(sql)); // trace has different sql
         Assert.Contains(errors, e => e.Code == "CITATION_SQL_NOT_IN_TRACE");
+    }
+
+    [Fact]
+    public void FuzzyProposalBelowThresholdRejected()
+    {
+        // Default threshold is 0.80; a 0.50 fuzzy proposal must be rejected so it never reaches the UI.
+        var sql = "SELECT 1 FROM selected_range";
+        var json = JsonSerializer.Serialize(new
+        {
+            proposals = new[]
+            {
+                new
+                {
+                    proposal_id = "p1",
+                    action = "update_cell",
+                    cell = "D45",
+                    value_kind = "value",
+                    old_value = "100",
+                    new_value = "200",
+                    reasoning = "fuzzy match",
+                    sql,
+                    match_confidence = 0.50,
+                    matched_on = "vendor"
+                }
+            }
+        });
+        var (_, errors) = _validator.Validate(RunId, json, Schema(), TraceWith(sql));
+        Assert.Contains(errors, e => e.Code == "FUZZY_BELOW_THRESHOLD");
+    }
+
+    [Fact]
+    public void FuzzyProposalAboveThresholdCarriesConfidence()
+    {
+        var sql = "SELECT 1 FROM selected_range";
+        var json = JsonSerializer.Serialize(new
+        {
+            proposals = new[]
+            {
+                new
+                {
+                    proposal_id = "p1", action = "update_cell", cell = "D45", value_kind = "value",
+                    old_value = "100", new_value = "200", reasoning = "fuzzy match", sql,
+                    match_confidence = 0.87, matched_on = "vendor"
+                }
+            }
+        });
+        var (proposals, errors) = _validator.Validate(RunId, json, Schema(), TraceWith(sql));
+        Assert.Empty(errors);
+        Assert.Equal(0.87, proposals[0].Citations[0].Data!.MatchConfidence);
+        Assert.Equal("vendor", proposals[0].Citations[0].Data!.MatchedOn);
     }
 
     [Fact]
@@ -138,8 +161,11 @@ public sealed class ProposalValidatorTests
     }
 
     [Fact]
-    public void UnqualifiedTargetRejected()
+    public void MissingCellRejected()
     {
+        // Flat schema injects workbook/sheet from the selection schema; a blank cell is the
+        // remaining way to under-qualify a target and must be rejected.
+        var sql = "SELECT 1 FROM selected_range";
         var json = JsonSerializer.Serialize(new
         {
             proposals = new[]
@@ -148,15 +174,16 @@ public sealed class ProposalValidatorTests
                 {
                     proposal_id = "p1",
                     action = "update_cell",
-                    target = new { workbook = "", sheet = "", cell = "" },
+                    cell = "",
+                    value_kind = "value",
                     old_value = "1",
                     new_value = "2",
                     reasoning = "x",
-                    citations = new[] { new { kind = "selection", sheet = "Recon", cells = "D45" } }
+                    sql
                 }
             }
         });
-        var (_, errors) = _validator.Validate(RunId, json, Schema(), []);
-        Assert.Contains(errors, e => e.Code == "UNQUALIFIED_TARGET");
+        var (_, errors) = _validator.Validate(RunId, json, Schema(), TraceWith(sql));
+        Assert.Contains(errors, e => e.Code == "MISSING_CELL");
     }
 }

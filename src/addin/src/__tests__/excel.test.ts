@@ -1,4 +1,4 @@
-import { approveWrite, captureSelection, jumpTo } from '../office/excel';
+import { approveWrite, captureSelection, captureWpTotal, jumpTo } from '../office/excel';
 import type { Proposal } from '../types';
 
 const PROPOSAL: Proposal = {
@@ -103,6 +103,50 @@ describe('excel.ts — captureSelection', () => {
     expect(sel.workbook).toBe('WP.xlsx');
     expect(sel.hasHeaders).toBe(true);
   });
+
+  it('falls back to the used range when only a single cell is selected', async () => {
+    const syncFn = jest.fn().mockResolvedValue(undefined);
+    const usedRangeMock = {
+      load: jest.fn(),
+      isNullObject: false,
+      address: 'Recon!A1:D5',
+      values: [
+        ['date', 'ref', 'vendor', 'amount'],
+        ['2024-01-01', 'REF001', 'Vendor A', 1000],
+      ],
+    };
+    const worksheetMock = {
+      load: jest.fn(),
+      name: 'Recon',
+      getUsedRangeOrNullObject: jest.fn().mockReturnValue(usedRangeMock),
+    };
+    const selectedMock = {
+      load: jest.fn(),
+      address: 'Recon!B2',
+      values: [['']],
+      rowCount: 1,
+      columnCount: 1,
+      worksheet: worksheetMock,
+    };
+    (global as any).Excel = {
+      run: jest.fn().mockImplementation(async (fn: (ctx: unknown) => Promise<unknown>) => {
+        const ctx = {
+          workbook: { getSelectedRange: jest.fn().mockReturnValue(selectedMock) },
+          sync: syncFn,
+        };
+        return fn(ctx);
+      }),
+    };
+    (global as any).Office = {
+      context: { document: { url: 'C:\\work\\WP.xlsx' } },
+    };
+
+    const sel = await captureSelection();
+    expect(worksheetMock.getUsedRangeOrNullObject).toHaveBeenCalled();
+    expect(sel.rangeA1).toBe('A1:D5');
+    expect(sel.values).toHaveLength(2);
+    expect(sel.hasHeaders).toBe(true);
+  });
 });
 
 describe('excel.ts — jumpTo', () => {
@@ -123,5 +167,45 @@ describe('excel.ts — jumpTo', () => {
 
     await jumpTo({ workbook: 'WP.xlsx', sheet: 'Recon', cell: 'D45' });
     expect(selectFn).toHaveBeenCalled();
+  });
+
+  it('selects the whole row when rowNumber is provided', async () => {
+    const syncFn = jest.fn().mockResolvedValue(undefined);
+    const getRange = jest.fn().mockReturnValue({ select: jest.fn() });
+    const sheetMock = { getRange };
+    (global as any).Excel = {
+      run: jest.fn().mockImplementation(async (fn: (ctx: unknown) => Promise<unknown>) => {
+        const ctx = { workbook: { worksheets: { getItem: jest.fn().mockReturnValue(sheetMock) } }, sync: syncFn };
+        return fn(ctx);
+      }),
+    };
+    await jumpTo({ workbook: 'WP.xlsx', sheet: 'Recon', cell: 'D45' }, { rowNumber: 47, lastUsedCol: 'F' });
+    expect(getRange).toHaveBeenCalledWith('A47:F47');
+  });
+});
+
+describe('excel.ts — captureWpTotal', () => {
+  function mockCell(value: unknown) {
+    const syncFn = jest.fn().mockResolvedValue(undefined);
+    const rangeMock = { load: jest.fn(), values: [[value]] };
+    (global as any).Excel = {
+      run: jest.fn().mockImplementation(async (fn: (ctx: unknown) => Promise<unknown>) => {
+        const ctx = {
+          workbook: { worksheets: { getActiveWorksheet: jest.fn().mockReturnValue({ getRange: jest.fn().mockReturnValue(rangeMock) }) } },
+          sync: syncFn,
+        };
+        return fn(ctx);
+      }),
+    };
+  }
+
+  it('returns the cell value as a string', async () => {
+    mockCell(47250);
+    expect(await captureWpTotal('D120')).toBe('47250');
+  });
+
+  it('returns null for an empty cell', async () => {
+    mockCell('');
+    expect(await captureWpTotal('D120')).toBeNull();
   });
 });

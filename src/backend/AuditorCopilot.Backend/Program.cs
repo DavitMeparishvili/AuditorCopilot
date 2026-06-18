@@ -3,8 +3,13 @@ using AuditorCopilot.Backend.Hubs;
 using AuditorCopilot.Backend.Middleware;
 using AuditorCopilot.Backend.Services;
 using AuditorCopilot.Core.Agent;
+using AuditorCopilot.Core.Matching;
 using AuditorCopilot.Core.Models;
+using AuditorCopilot.Core.Normalization;
+using AuditorCopilot.Core.Reconciliation;
+using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
+using AuditorCopilot.Infrastructure.Files;
 using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Llm;
 using Microsoft.Extensions.Options;
@@ -39,12 +44,39 @@ builder.Services.AddOptions<EngagementOptions>()
     .Validate(o => !string.IsNullOrWhiteSpace(o.RootPath), "Engagement:RootPath is required")
     .ValidateOnStart();
 
+// Phase 2 configuration (§4.11). Validation-on-start: a bad value is fatal with a named key.
+builder.Services.AddOptions<ReconciliationOptions>()
+    .Bind(builder.Configuration.GetSection("Reconciliation"))
+    .Validate(o => o.RoundingTolerance > 0, "Reconciliation:RoundingTolerance must be > 0")
+    .Validate(o => !o.MaterialityThreshold.HasValue || o.MaterialityThreshold.Value > 0,
+        "Reconciliation:MaterialityThreshold, if present, must be > 0")
+    .Validate(o => o.CurrencyScale is >= 0 and <= 10, "Reconciliation:CurrencyScale must be 0–10")
+    .ValidateOnStart();
+builder.Services.AddOptions<MatchingOptions>()
+    .Bind(builder.Configuration.GetSection("Matching"))
+    .Validate(o => o.FuzzyThreshold is >= 0.0 and <= 1.0, "Matching:FuzzyThreshold must be 0.0–1.0")
+    .ValidateOnStart();
+builder.Services.AddOptions<FilesOptions>()
+    .Bind(builder.Configuration.GetSection("Files"))
+    .Validate(o => o.MaxRegisteredFiles > 0, "Files:MaxRegisteredFiles must be > 0")
+    .ValidateOnStart();
+
 // Core services
 builder.Services.AddSingleton<SessionTokenService>();
 builder.Services.AddSingleton<RunLockService>();
 builder.Services.AddSingleton<AuditStore>();
+builder.Services.AddSingleton<MigrationRunner>();
+builder.Services.AddSingleton<AccountingFormatNormalizer>();
 builder.Services.AddSingleton<DuckDbConnectionFactory>();
 builder.Services.AddSingleton<SelectionLoader>();
+
+// Phase 2: matching, schema inspection, source-file registry, tie-out.
+builder.Services.AddSingleton<FuzzyMatcher>();
+builder.Services.AddSingleton<FindFuzzyMatchesTool>();
+builder.Services.AddSingleton<SchemaInspector>();
+builder.Services.AddSingleton<SourceFileRegistry>();
+builder.Services.AddSingleton<ILedgerDecimalQuery, DuckLedgerDecimalQuery>();
+builder.Services.AddSingleton<TieOutEngine>();
 
 // SqlGuard — scoped to engagement root
 builder.Services.AddSingleton<SqlGuard>(sp =>
@@ -113,6 +145,9 @@ var auditStore = app.Services.GetRequiredService<AuditStore>();
 var chainOk = auditStore.VerifyChain();
 if (!chainOk)
     app.Logger.LogCritical("AUDIT CHAIN IS BROKEN — review audit.db before continuing");
+
+// Phase 2: apply versioned schema migrations (source_files, …) after chain verification (T-202).
+app.Services.GetRequiredService<MigrationRunner>().Apply();
 
 // Middleware pipeline
 app.UseMiddleware<SecurityMiddleware>();

@@ -15,6 +15,8 @@ export interface DataCitation {
   fullPath: string;
   sql: string;
   rowRange: string;
+  matchConfidence?: number;  // Phase 2 (D29): fuzzy-match confidence, if any
+  matchedOn?: string;        // Phase 2 (D29): the column matched on
 }
 
 export interface SelectionCitation {
@@ -44,6 +46,37 @@ export interface TokenUsage {
 }
 
 export type CardStatus = 'pending' | 'approved' | 'rejected' | 'stale' | 'busy';
+
+export type FileKind = 'ledger' | 'bank' | 'invoice' | 'other';
+
+export interface SchemaColumn {
+  name: string;
+  type: string;
+}
+
+export interface SourceFile {
+  id: string;
+  fileName: string;
+  filePath: string;
+  fileHash?: string;
+  kind: FileKind;
+  isStale: boolean;
+  rowCount?: number | null;
+  schemaColumns: SchemaColumn[];
+  addedAt?: string;
+}
+
+export interface TieOutResult {
+  arithmeticTiesOut: boolean;
+  ledgerTotal: string;
+  bankTotal: string;
+  explained: string;
+  unexplained: string;
+  wpStatus: 'verified' | 'mismatch' | 'unverified';
+  wpTotal?: string | null;
+  unexplainedAboveMateriality: boolean;
+  materialityStatus: 'configured' | 'unconfigured';
+}
 
 export interface HealthResponse {
   status: string;

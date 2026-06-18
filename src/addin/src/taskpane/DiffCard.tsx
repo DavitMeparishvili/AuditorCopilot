@@ -56,7 +56,23 @@ const s: Record<string, React.CSSProperties> = {
   rejectBtn: { padding: '4px 12px', fontSize: 12, border: 'none', borderRadius: 2, cursor: 'pointer', background: '#D83B01', color: '#fff' },
   jumpBtn: { padding: '4px 12px', fontSize: 12, border: 'none', borderRadius: 2, cursor: 'pointer', background: '#0078D4', color: '#fff' },
   staleMsg: { fontSize: 11, color: '#E8A200', marginTop: 6, fontStyle: 'italic' },
+  badgeGreen: { fontSize: 10, padding: '2px 6px', borderRadius: 10, background: '#DFF6DD', color: '#107C10', marginLeft: 6 },
+  badgeYellow: { fontSize: 10, padding: '2px 6px', borderRadius: 10, background: '#FFF4CE', color: '#8A6D00', marginLeft: 6 },
 };
+
+/** Phase 2 (§4.9): confidence badge — green ≥ 0.90, yellow below. */
+function ConfidenceBadge({ proposal }: { proposal: Proposal }) {
+  const conf = proposal.citations
+    .map((c) => (c.kind === 'data' ? c.matchConfidence : undefined))
+    .find((v): v is number => typeof v === 'number');
+  if (conf == null) return null;
+  const pct = Math.round(conf * 100);
+  return (
+    <span style={conf >= 0.9 ? s.badgeGreen : s.badgeYellow} data-testid="confidence-badge">
+      {pct}% match
+    </span>
+  );
+}
 
 function badgeStyle(status: CardStatus): React.CSSProperties {
   return {
@@ -145,6 +161,7 @@ export function DiffCard({ proposal, status }: Props) {
       <div style={s.header}>
         <span style={s.cell}>
           {proposal.target.sheet}!{proposal.target.cell}
+          <ConfidenceBadge proposal={proposal} />
         </span>
         <span style={badgeStyle(status)}>{status}</span>
       </div>

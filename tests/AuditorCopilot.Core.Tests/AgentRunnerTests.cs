@@ -46,12 +46,12 @@ public sealed class AgentRunnerTests
                         {
                             proposal_id = "p1",
                             action = "update_cell",
-                            target = new { workbook = "WP.xlsx", sheet = "Recon", cell = "D45" },
+                            cell = "D45",
                             value_kind = "value",
                             old_value = "5000.00",
                             new_value = "4750.00",
                             reasoning = "Bank shows 4750",
-                            citations = new[] { new { kind = "data", file = "bank.csv", full_path = "/x", sql, row_range = "19" } }
+                            sql
                         }
                     }
                 }))],

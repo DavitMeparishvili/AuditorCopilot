@@ -4,8 +4,10 @@ using AuditorCopilot.Backend.Hubs;
 using AuditorCopilot.Backend.Services;
 using AuditorCopilot.Core.Agent;
 using AuditorCopilot.Core.Models;
+using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.DuckDb;
+using AuditorCopilot.Infrastructure.Files;
 using AuditorCopilot.Infrastructure.Llm;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
@@ -23,6 +25,8 @@ public sealed class AuditController(
     SelectionLoader selectionLoader,
     SqlGuard sqlGuard,
     EngagementFileInspector fileInspector,
+    SourceFileRegistry sourceFiles,
+    FindFuzzyMatchesTool fuzzyTool,
     IHubContext<SessionHub> hub,
     IOptions<LlmOptions> llmOptions,
     IOptions<DuckOptions> duckOptions,
@@ -65,7 +69,24 @@ public sealed class AuditController(
                 using var conn = duckFactory.CreateRunConnection();
                 var schema = selectionLoader.Load(conn, req.Selection);
                 var ledgerTool = new ExecuteLedgerQueryTool(conn, sqlGuard, duckOptions, toolLogger);
-                var availableFiles = fileInspector.Inspect(conn);
+
+                // Phase 2: when source files are registered, run the multi-file reconciliation
+                // mode — v2 prompt with the registered-file summary + the fuzzy-matching tool.
+                // Otherwise fall back to the Phase 1 single-cell loop (engagement CSV inspection).
+                var registered = sourceFiles.List();
+                string? registeredFilesSummary = null;
+                IReadOnlyList<EngagementFileInfo>? availableFiles = null;
+                IReadOnlyList<IToolHandler> perRunTools = [ledgerTool];
+
+                if (registered.Count > 0)
+                {
+                    registeredFilesSummary = RegisteredFileSummary.Build(registered);
+                    perRunTools = [ledgerTool, fuzzyTool];
+                }
+                else
+                {
+                    availableFiles = fileInspector.Inspect(conn);
+                }
 
                 var result = await agentRunner.RunAsync(
                     runId,
@@ -79,8 +100,9 @@ public sealed class AuditController(
                         await hub.Clients.All.SendAsync(SessionHubEvents.TokenStream,
                             new { runId, delta }, ct),
                     cts.Token,
-                    perRunTools: [ledgerTool],
-                    availableFiles: availableFiles);
+                    perRunTools: perRunTools,
+                    availableFiles: availableFiles,
+                    registeredFilesSummary: registeredFilesSummary);
 
                 // Log terminal
                 auditStore.Append(new AuditEntry
