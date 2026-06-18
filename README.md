@@ -2,6 +2,8 @@
 
 AI-powered audit assistant — **Propose → Diff → Commit** with hash-chained audit log.
 
+> Full vision, architecture, and implementation plan: **[Auditor Copilot — Technical Design](./TECHNICAL_DESIGN.md)**
+
 Phase 1: Excel task pane, single `update_cell` action, DuckDB math engine, Anthropic LLM.
 
 ---
