@@ -20,6 +20,10 @@ node_modules/
 src/addin/dist/
 src/addin/.env
 
+# Deploy artifacts (binaries, zips — build outputs only; scripts stay)
+deploy/dist/
+deploy/*.zip
+
 # OS
 .DS_Store
 Thumbs.db
