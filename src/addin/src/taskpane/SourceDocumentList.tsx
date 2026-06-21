@@ -21,7 +21,7 @@ const s: Record<string, React.CSSProperties> = {
   err: { color: '#A4262C', fontSize: 11, marginTop: 4 },
 };
 
-const KINDS: FileKind[] = ['ledger', 'bank', 'invoice', 'other'];
+const KINDS: FileKind[] = ['ledger', 'bank', 'invoice', 'template', 'other'];
 
 export function SourceDocumentList() {
   const { sourceFiles, upsertSourceFile, removeSourceFile } = useStore();

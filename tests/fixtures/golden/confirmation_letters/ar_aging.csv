@@ -1,0 +1,9 @@
+date,account_ref,account_name,balance,address,contact_name,contact_email,days_outstanding
+6/21/2026,AR-001,Acme Corp,25000,"123 Main St, New York NY 10001",John Smith,jsmith@acmecorp.com,45
+6/21/2026,AR-002,Beta Industries,8500,"456 Oak Ave, Boston MA 02101",Sarah Johnson,sjohnson@betaind.com,32
+6/21/2026,AR-003,Gamma Partners,950,"789 Pine Rd, Chicago IL 60601",Mike Davis,mdavis@gammapart.com,15
+6/21/2026,AR-004,Delta Ltd,42000,"321 Elm St, Houston TX 77001",Emma Wilson,ewilson@deltaltd.com,60
+6/21/2026,AR-005,Epsilon LLC,3200,"654 Maple Dr, Phoenix AZ 85001",Tom Brown,tbrown@epsilonllc.com,22
+6/21/2026,AR-006,Zeta Corp,18500,"987 Cedar Ln, Philadelphia PA 19101",Lisa Chen,lchen@zetacorp.com,38
+6/21/2026,AR-007,Eta Services,-950,"147 Birch Blvd, San Antonio TX 78201",David Park,dpark@etaservices.com,5
+6/21/2026,AR-008,Theta Global,31250,"258 Walnut Way, San Diego CA 92101",Jennifer Lee,jlee@thetaglobal.com,52

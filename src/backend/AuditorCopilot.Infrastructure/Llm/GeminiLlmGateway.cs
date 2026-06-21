@@ -136,7 +136,10 @@ public sealed class GeminiLlmGateway(
                         JsonElement schema;
                         try { schema = JsonDocument.Parse(t.InputSchemaJson).RootElement; }
                         catch { schema = JsonDocument.Parse("{}").RootElement; }
-                        return new { name = t.Name, description = t.Description, parameters = schema };
+                        // Gemini rejects JSON Schema keywords it doesn't know (additionalProperties,
+                        // $schema, $defs, etc.). Strip them before sending.
+                        var sanitized = SanitizeSchema(schema);
+                        return new { name = t.Name, description = t.Description, parameters = sanitized };
                     }).ToArray()
                 }
             ];
@@ -276,6 +279,73 @@ public sealed class GeminiLlmGateway(
             return resp.IsSuccessStatusCode || (int)resp.StatusCode == 429;
         }
         catch { return false; }
+    }
+
+    // Gemini's function-declaration schema accepts a strict subset of JSON Schema.
+    // Strip keywords it rejects so tool authors don't need to know Gemini's limits.
+    static readonly HashSet<string> UnsupportedSchemaKeys = new(StringComparer.Ordinal)
+    {
+        "additionalProperties", "$schema", "$id", "$defs", "definitions",
+        "if", "then", "else", "not", "allOf", "anyOf", "oneOf",
+        "contentEncoding", "contentMediaType", "examples", "default",
+    };
+
+    static JsonElement SanitizeSchema(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.Object)
+        {
+            var buf = new System.Text.StringBuilder();
+            using var w = new Utf8JsonWriter(new System.IO.MemoryStream());
+            // Write to a MemoryStream via JsonWriter, return re-parsed element.
+            var ms = new System.IO.MemoryStream();
+            using (var writer = new Utf8JsonWriter(ms))
+            {
+                WriteObject(writer, el);
+            }
+            ms.Position = 0;
+            return JsonDocument.Parse(ms).RootElement.Clone();
+        }
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            var ms = new System.IO.MemoryStream();
+            using (var writer = new Utf8JsonWriter(ms))
+            {
+                WriteArray(writer, el);
+            }
+            ms.Position = 0;
+            return JsonDocument.Parse(ms).RootElement.Clone();
+        }
+        return el;
+    }
+
+    static void WriteValue(Utf8JsonWriter w, JsonElement el)
+    {
+        switch (el.ValueKind)
+        {
+            case JsonValueKind.Object: WriteObject(w, el); break;
+            case JsonValueKind.Array:  WriteArray(w, el);  break;
+            default: el.WriteTo(w);                        break;
+        }
+    }
+
+    static void WriteObject(Utf8JsonWriter w, JsonElement el)
+    {
+        w.WriteStartObject();
+        foreach (var prop in el.EnumerateObject())
+        {
+            if (UnsupportedSchemaKeys.Contains(prop.Name)) continue;
+            w.WritePropertyName(prop.Name);
+            WriteValue(w, prop.Value);
+        }
+        w.WriteEndObject();
+    }
+
+    static void WriteArray(Utf8JsonWriter w, JsonElement el)
+    {
+        w.WriteStartArray();
+        foreach (var item in el.EnumerateArray())
+            WriteValue(w, item);
+        w.WriteEndArray();
     }
 
     // ── Response DTOs ──────────────────────────────────────────────────────────

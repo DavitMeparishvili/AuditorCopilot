@@ -21,4 +21,7 @@ public static class SessionHubEvents
     public const string FileRegistered = "fileRegistered";
     public const string FileRemoved = "fileRemoved";
     public const string TieoutCompleted = "tieoutCompleted";
+
+    // Phase 3 (§4.6)
+    public const string DocumentsGenerated = "documentsGenerated";
 }

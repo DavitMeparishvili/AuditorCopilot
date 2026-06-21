@@ -30,9 +30,15 @@ export interface SelectionPayload {
   values: (string | number | boolean | null)[][];
 }
 
+export interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
 export async function postChat(payload: {
   prompt: string;
   selection: SelectionPayload;
+  history?: ChatTurn[];
 }): Promise<{ run_id: string }> {
   const res = await apiFetch('/api/audit/chat', {
     method: 'POST',

@@ -1,0 +1,62 @@
+[
+  {
+    "AccountRef": "AR-001",
+    "AccountName": "Acme Corp",
+    "Balance": "$25,000.00",
+    "Address": "123 Main St, New York NY 10001",
+    "ContactName": "John Smith",
+    "LetterDate": "June 21, 2026",
+    "AuditFirmName": "Test Audit Firm LLP",
+    "ConfirmationDeadline": "July 5, 2026",
+    "BalanceAsOfDate": "December 31, 2025",
+    "ConfirmationReplyEmail": "confirmations@testauditfirm.example"
+  },
+  {
+    "AccountRef": "AR-002",
+    "AccountName": "Beta Industries",
+    "Balance": "$8,500.00",
+    "Address": "456 Oak Ave, Boston MA 02101",
+    "ContactName": "Sarah Johnson",
+    "LetterDate": "June 21, 2026",
+    "AuditFirmName": "Test Audit Firm LLP",
+    "ConfirmationDeadline": "July 5, 2026",
+    "BalanceAsOfDate": "December 31, 2025",
+    "ConfirmationReplyEmail": "confirmations@testauditfirm.example"
+  },
+  {
+    "AccountRef": "AR-004",
+    "AccountName": "Delta Ltd",
+    "Balance": "$42,000.00",
+    "Address": "321 Elm St, Houston TX 77001",
+    "ContactName": "Emma Wilson",
+    "LetterDate": "June 21, 2026",
+    "AuditFirmName": "Test Audit Firm LLP",
+    "ConfirmationDeadline": "July 5, 2026",
+    "BalanceAsOfDate": "December 31, 2025",
+    "ConfirmationReplyEmail": "confirmations@testauditfirm.example"
+  },
+  {
+    "AccountRef": "AR-006",
+    "AccountName": "Zeta Corp",
+    "Balance": "$18,500.00",
+    "Address": "987 Cedar Ln, Philadelphia PA 19101",
+    "ContactName": "Lisa Chen",
+    "LetterDate": "June 21, 2026",
+    "AuditFirmName": "Test Audit Firm LLP",
+    "ConfirmationDeadline": "July 5, 2026",
+    "BalanceAsOfDate": "December 31, 2025",
+    "ConfirmationReplyEmail": "confirmations@testauditfirm.example"
+  },
+  {
+    "AccountRef": "AR-008",
+    "AccountName": "Theta Global",
+    "Balance": "$31,250.00",
+    "Address": "258 Walnut Way, San Diego CA 92101",
+    "ContactName": "Jennifer Lee",
+    "LetterDate": "June 21, 2026",
+    "AuditFirmName": "Test Audit Firm LLP",
+    "ConfirmationDeadline": "July 5, 2026",
+    "BalanceAsOfDate": "December 31, 2025",
+    "ConfirmationReplyEmail": "confirmations@testauditfirm.example"
+  }
+]

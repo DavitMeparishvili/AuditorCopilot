@@ -3,8 +3,8 @@ using System.Text;
 namespace AuditorCopilot.Infrastructure.Files;
 
 /// <summary>
-/// Builds the registered-file summary block injected into the Phase 2 system prompt (§4.4),
-/// giving the model exact canonical paths and column schemas so it never guesses a path.
+/// Builds the registered-file summary block injected into the agent system prompt (§4.4, §4.1 Phase 3).
+/// Template files render their placeholder list; structured files render column schemas.
 /// </summary>
 public static class RegisteredFileSummary
 {
@@ -18,10 +18,24 @@ public static class RegisteredFileSummary
         foreach (var f in files)
         {
             sb.AppendLine($"- {f.FileName} [kind: {f.Kind}] path: \"{f.FilePath}\"");
-            var cols = string.Join(", ", f.SchemaColumns.Select(c => $"{c.Name} ({c.DuckDbType})"));
-            sb.AppendLine($"  Columns: {cols}");
-            if (f.RowCount.HasValue)
-                sb.AppendLine($"  ~{f.RowCount.Value} rows");
+            // The id is required verbatim for tool arguments that reference a file (e.g.
+            // generate_confirmation_letters.template_file_id). Use SQL on the path, ids on the tool.
+            sb.AppendLine($"  id: {f.Id}");
+
+            if (string.Equals(f.Kind, "template", StringComparison.OrdinalIgnoreCase))
+            {
+                // Render placeholder names for the model, sorted for readability.
+                var names = f.SchemaColumns.Select(c => c.Name).OrderBy(n => n);
+                sb.AppendLine($"  Required merge fields: {string.Join(", ", names)}");
+            }
+            else
+            {
+                var cols = string.Join(", ", f.SchemaColumns.Select(c => $"{c.Name} ({c.DuckDbType})"));
+                sb.AppendLine($"  Columns: {cols}");
+                if (f.RowCount.HasValue)
+                    sb.AppendLine($"  ~{f.RowCount.Value} rows");
+            }
+
             if (f.IsStale)
                 sb.AppendLine("  ⚠ STALE — file changed since registration; re-register to refresh.");
         }

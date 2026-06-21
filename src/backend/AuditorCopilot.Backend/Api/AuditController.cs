@@ -1,13 +1,17 @@
+using System.Globalization;
 using System.Text.Json;
 using Anthropic;
 using AuditorCopilot.Backend.Hubs;
 using AuditorCopilot.Backend.Services;
 using AuditorCopilot.Core.Agent;
+using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Core.Models;
+using AuditorCopilot.Core.Reconciliation;
 using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Files;
+using AuditorCopilot.Infrastructure.Letters;
 using AuditorCopilot.Infrastructure.Llm;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
@@ -27,9 +31,12 @@ public sealed class AuditController(
     EngagementFileInspector fileInspector,
     SourceFileRegistry sourceFiles,
     FindFuzzyMatchesTool fuzzyTool,
+    GenerateConfirmationLettersTool generateLettersTool,
     IHubContext<SessionHub> hub,
     IOptions<LlmOptions> llmOptions,
     IOptions<DuckOptions> duckOptions,
+    IOptions<ReconciliationOptions> reconciliationOptions,
+    IOptions<LettersOptions> lettersOptions,
     ILogger<AuditController> logger,
     ILogger<ExecuteLedgerQueryTool> toolLogger) : ControllerBase
 {
@@ -81,12 +88,52 @@ public sealed class AuditController(
                 if (registered.Count > 0)
                 {
                     registeredFilesSummary = RegisteredFileSummary.Build(registered);
-                    perRunTools = [ledgerTool, fuzzyTool];
+
+                    // Phase 3: include generate_confirmation_letters tool when templates are registered.
+                    // Set per-run context on the (singleton) tool before the agent loop.
+                    var hasTemplate = registered.Any(f =>
+                        string.Equals(f.Kind, "template", StringComparison.OrdinalIgnoreCase));
+
+                    generateLettersTool.RunId    = runId;
+                    generateLettersTool.UserId   = userId;
+                    generateLettersTool.ModelUsed = llmOptions.Value.ModelId;
+                    generateLettersTool.Progress  = new Progress<string>(msg =>
+                        _ = hub.Clients.All.SendAsync(SessionHubEvents.RunStatus,
+                            new { runId, step = "letter_gen", message = msg }));
+
+                    perRunTools = hasTemplate
+                        ? (IReadOnlyList<IToolHandler>)[ledgerTool, fuzzyTool, generateLettersTool]
+                        : [ledgerTool, fuzzyTool];
                 }
                 else
                 {
                     availableFiles = fileInspector.Inspect(conn);
                 }
+
+                var materialityThreshold = reconciliationOptions.Value.MaterialityThreshold.HasValue
+                    ? reconciliationOptions.Value.MaterialityThreshold.Value.ToString("F2")
+                    : null;
+
+                // Merge fields not present in the aging file are injected into the v3 prompt
+                // (the model has no other source for them). LetterDate/ConfirmationDeadline are
+                // computed server-side from today so generation is deterministic.
+                var today = DateTime.Today;
+                var letterDate = today.ToString("MMMM d, yyyy", CultureInfo.InvariantCulture);
+                var confirmationDeadline = today
+                    .AddDays(lettersOptions.Value.ConfirmationDeadlineDays)
+                    .ToString("MMMM d, yyyy", CultureInfo.InvariantCulture);
+                var auditFirmName = lettersOptions.Value.AuditFirmName;
+                var balanceAsOfDate = lettersOptions.Value.BalanceAsOfDate;
+                var confirmationReplyEmail = lettersOptions.Value.ConfirmationReplyEmail;
+
+                // Multi-turn (Option A): the add-in supplies prior turns so the agent can resume an
+                // exchange. Keep only well-formed user/assistant text turns; cap length to bound the
+                // prompt size and ignore any client-supplied tool-call noise.
+                var conversationHistory = (req.History ?? [])
+                    .Where(t => (t.Role == "user" || t.Role == "assistant") && !string.IsNullOrWhiteSpace(t.Content))
+                    .TakeLast(40)
+                    .Select(t => new LlmMessage(t.Role, t.Content))
+                    .ToList();
 
                 var result = await agentRunner.RunAsync(
                     runId,
@@ -102,7 +149,14 @@ public sealed class AuditController(
                     cts.Token,
                     perRunTools: perRunTools,
                     availableFiles: availableFiles,
-                    registeredFilesSummary: registeredFilesSummary);
+                    registeredFilesSummary: registeredFilesSummary,
+                    materialityThreshold: materialityThreshold,
+                    auditFirmName: auditFirmName,
+                    confirmationDeadline: confirmationDeadline,
+                    letterDate: letterDate,
+                    balanceAsOfDate: balanceAsOfDate,
+                    confirmationReplyEmail: confirmationReplyEmail,
+                    conversationHistory: conversationHistory);
 
                 // Log terminal
                 auditStore.Append(new AuditEntry
@@ -141,6 +195,32 @@ public sealed class AuditController(
 
                     await hub.Clients.All.SendAsync(SessionHubEvents.ProposalsReady,
                         new { runId, proposals = result.Proposals }, cts.Token);
+                    await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                        new { runId, terminalState = result.Status.ToString(), usage = result.TotalUsage }, cts.Token);
+                }
+                else if (result.Status == RunStatus.DocumentsGenerated && result.GeneratedDocuments != null)
+                {
+                    var docs = result.GeneratedDocuments;
+                    await hub.Clients.All.SendAsync(SessionHubEvents.DocumentsGenerated,
+                        new
+                        {
+                            runId,
+                            generatedCount  = docs.GeneratedCount,
+                            skippedCount    = docs.SkippedCount,
+                            outputFolder    = docs.OutputFolder,
+                            documents       = docs.Documents.Select(d => new
+                            {
+                                docId       = d.DocId,
+                                accountName = d.AccountName,
+                                balance     = d.Balance,
+                                outputPath  = d.OutputPath,
+                            }),
+                            skipped = docs.Skipped.Select(s => new
+                            {
+                                accountName = s.AccountName,
+                                reason      = s.Reason,
+                            }),
+                        }, cts.Token);
                     await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
                         new { runId, terminalState = result.Status.ToString(), usage = result.TotalUsage }, cts.Token);
                 }
@@ -214,6 +294,20 @@ public sealed class ChatRequest
 {
     public string Prompt { get; set; } = "";
     public SelectionData? Selection { get; set; }
+
+    /// <summary>
+    /// Prior conversation turns (oldest first), supplied by the add-in so the agent can continue
+    /// a multi-turn exchange (e.g. answer a clarifying question it asked on a previous send).
+    /// The server is otherwise stateless; this is the only conversation context it receives.
+    /// </summary>
+    public List<ChatTurn>? History { get; set; }
+}
+
+/// <summary>One prior conversation turn. <see cref="Role"/> is "user" or "assistant".</summary>
+public sealed class ChatTurn
+{
+    public string Role { get; set; } = "";
+    public string Content { get; set; } = "";
 }
 
 public sealed class CommitRequest

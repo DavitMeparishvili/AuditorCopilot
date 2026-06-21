@@ -33,7 +33,7 @@ public sealed class ExecuteLedgerQueryTool : IToolHandler
         "execute_ledger_query",
         "Execute a read-only SQL SELECT query against the selected range and engagement CSV files. " +
         "DuckDB computes the result — never compute values yourself. " +
-        "Use CAST(col AS DECIMAL(28,2)) for monetary columns.",
+        "For monetary columns use normalize_amount(CAST(col AS VARCHAR)) — never cast raw accounting strings directly to DECIMAL.",
         """
         {
           "type": "object",

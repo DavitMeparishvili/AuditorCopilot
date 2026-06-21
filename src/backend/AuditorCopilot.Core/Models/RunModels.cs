@@ -4,6 +4,7 @@ public enum RunStatus
 {
     Running,
     ProposalsReady,
+    DocumentsGenerated,
     CompletedWithMessage,
     HaltedStepLimit,
     HaltedLoopDetected,
@@ -42,4 +43,5 @@ public sealed record RunResult(
     string? Message,
     TokenUsage TotalUsage,
     IReadOnlyList<ToolCallTrace> Trace,
-    string SystemPromptHash);
+    string SystemPromptHash,
+    Core.LetterGeneration.DocumentGenerationResult? GeneratedDocuments = null);

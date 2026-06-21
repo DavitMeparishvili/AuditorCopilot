@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <PackageReference Include="Anthropic" Version="12.29.0" />
+    <PackageReference Include="DocumentFormat.OpenXml" Version="3.2.0" />
     <PackageReference Include="DuckDB.NET.Bindings.Full" Version="1.5.3" />
     <PackageReference Include="DuckDB.NET.Data" Version="1.5.3" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />

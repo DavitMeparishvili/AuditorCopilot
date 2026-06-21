@@ -47,7 +47,7 @@ export interface TokenUsage {
 
 export type CardStatus = 'pending' | 'approved' | 'rejected' | 'stale' | 'busy';
 
-export type FileKind = 'ledger' | 'bank' | 'invoice' | 'other';
+export type FileKind = 'ledger' | 'bank' | 'invoice' | 'template' | 'other';
 
 export interface SchemaColumn {
   name: string;

@@ -3,6 +3,7 @@ using AuditorCopilot.Backend.Hubs;
 using AuditorCopilot.Backend.Middleware;
 using AuditorCopilot.Backend.Services;
 using AuditorCopilot.Core.Agent;
+using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Core.Matching;
 using AuditorCopilot.Core.Models;
 using AuditorCopilot.Core.Normalization;
@@ -11,6 +12,7 @@ using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.Files;
 using AuditorCopilot.Infrastructure.DuckDb;
+using AuditorCopilot.Infrastructure.Letters;
 using AuditorCopilot.Infrastructure.Llm;
 using Microsoft.Extensions.Options;
 
@@ -61,6 +63,13 @@ builder.Services.AddOptions<FilesOptions>()
     .Validate(o => o.MaxRegisteredFiles > 0, "Files:MaxRegisteredFiles must be > 0")
     .ValidateOnStart();
 
+// Phase 3 configuration (§4.9).
+builder.Services.AddOptions<LettersOptions>()
+    .Bind(builder.Configuration.GetSection("Letters"))
+    .Validate(o => o.MaxAccountsPerRun is >= 1 and <= 1000,
+        "Letters:MaxAccountsPerRun must be 1–1000")
+    .ValidateOnStart();
+
 // Core services
 builder.Services.AddSingleton<SessionTokenService>();
 builder.Services.AddSingleton<RunLockService>();
@@ -77,6 +86,12 @@ builder.Services.AddSingleton<SchemaInspector>();
 builder.Services.AddSingleton<SourceFileRegistry>();
 builder.Services.AddSingleton<ILedgerDecimalQuery, DuckLedgerDecimalQuery>();
 builder.Services.AddSingleton<TieOutEngine>();
+
+// Phase 3: letter generation engine, store, and terminal tool.
+builder.Services.AddSingleton<TemplateEngine>();
+builder.Services.AddSingleton<GeneratedDocumentStore>();
+builder.Services.AddSingleton<DocumentGenerator>();
+builder.Services.AddSingleton<GenerateConfirmationLettersTool>();
 
 // SqlGuard — scoped to engagement root
 builder.Services.AddSingleton<SqlGuard>(sp =>

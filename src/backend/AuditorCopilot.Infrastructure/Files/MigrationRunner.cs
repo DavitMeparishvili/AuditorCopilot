@@ -32,6 +32,29 @@ public sealed class MigrationRunner(IOptions<AuditOptions> options, ILogger<Migr
               last_seen       TEXT NOT NULL
             );
             """),
+        (2, """
+            CREATE TABLE IF NOT EXISTS generated_documents (
+              id                TEXT PRIMARY KEY,
+              run_id            TEXT NOT NULL,
+              seq               INTEGER NOT NULL,
+              account_name      TEXT NOT NULL,
+              balance           TEXT NOT NULL,
+              template_file_id  TEXT,
+              template_hash     TEXT NOT NULL,
+              output_path       TEXT NOT NULL,
+              file_hash         TEXT NOT NULL,
+              generated_at      TEXT NOT NULL,
+              merge_fields_json TEXT
+            );
+
+            CREATE TRIGGER IF NOT EXISTS no_update_generated_documents
+              BEFORE UPDATE ON generated_documents BEGIN
+                SELECT RAISE(ABORT, 'generated_documents is append-only'); END;
+
+            CREATE TRIGGER IF NOT EXISTS no_delete_generated_documents
+              BEFORE DELETE ON generated_documents BEGIN
+                SELECT RAISE(ABORT, 'generated_documents is append-only'); END;
+            """),
     ];
 
     public void Apply()

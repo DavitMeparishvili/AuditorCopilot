@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.DuckDb;
+using AuditorCopilot.Infrastructure.Letters;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -26,11 +27,12 @@ public sealed record SourceFileRecord(
 /// </summary>
 public sealed class SourceFileRegistry : IDisposable
 {
-    static readonly string[] ValidKinds = ["ledger", "bank", "invoice", "other"];
+    static readonly string[] ValidKinds = ["ledger", "bank", "invoice", "template", "other"];
 
     readonly SqliteConnection _conn;
     readonly SqlGuard _guard;
     readonly SchemaInspector _inspector;
+    readonly TemplateEngine _templateEngine = new();
     readonly FilesOptions _options;
     readonly ILogger<SourceFileRegistry> _logger;
     readonly object _lock = new();
@@ -63,7 +65,24 @@ public sealed class SourceFileRegistry : IDisposable
 
         // 2. Hash. 3. Inspect schema + row count.
         var hash = FileHasher.HashFile(canonical);
-        var (columns, rowCount) = _inspector.Inspect(canonical);
+        IReadOnlyList<SchemaColumn> columns;
+        long? rowCount;
+        if (string.Equals(kind, "template", StringComparison.OrdinalIgnoreCase))
+        {
+            // Templates: scan for {{FieldName}} placeholders instead of DuckDB DESCRIBE.
+            var placeholders = _templateEngine.GetPlaceholders(canonical);
+            if (placeholders.Count == 0)
+                _logger.LogWarning("Template {Path} contains no {{FieldName}} placeholders — confirm the file is correct.", canonical);
+            // Store placeholder names as SchemaColumn with DuckDbType="placeholder" for compatibility.
+            columns = placeholders.Select(n => new SchemaColumn(n, "placeholder")).ToList();
+            rowCount = null;
+        }
+        else
+        {
+            var (cols, rc) = _inspector.Inspect(canonical);
+            columns = cols;
+            rowCount = rc;
+        }
         var schemaJson = JsonSerializer.Serialize(columns);
         var now = DateTime.UtcNow.ToString("o");
 

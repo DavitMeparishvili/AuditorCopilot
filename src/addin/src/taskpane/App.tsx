@@ -81,7 +81,14 @@ export default function App() {
       },
       onRunCompleted: (_runId, terminalState, message, usage) => {
         if (usage) setTokenUsage(usage);
-        if (message) addMessage({ type: 'status', text: message });
+        if (message) {
+          // A conversational reply (e.g. a clarifying question) is recorded as an assistant turn
+          // so the next send replays it as history; other terminal messages stay as status noise.
+          addMessage({
+            type: terminalState === 'CompletedWithMessage' ? 'assistant' : 'status',
+            text: message,
+          });
+        }
         if (terminalState !== 'ProposalsReady') {
           addMessage({ type: 'status', text: `Run ${terminalState}.` });
         }

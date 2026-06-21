@@ -21,6 +21,8 @@ public sealed class AgentRunner(
     static readonly string Phase1PromptHash = ComputeHash(Phase1PromptText);
     // Phase 2 prompt carries a {{registeredFilesSummary}} placeholder substituted per-run.
     static readonly string Phase2PromptTemplate = LoadPrompt("agent-system-v2.md", FallbackSystemPrompt);
+    // Phase 3 prompt extends Phase 2 with letter-generation instructions.
+    static readonly string Phase3PromptTemplate = LoadPrompt("agent-system-v3.md", Phase2PromptTemplate);
 
     readonly AgentOptions _options = options.Value;
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
@@ -69,7 +71,14 @@ public sealed class AgentRunner(
         CancellationToken ct,
         IReadOnlyList<IToolHandler>? perRunTools = null,
         IReadOnlyList<EngagementFileInfo>? availableFiles = null,
-        string? registeredFilesSummary = null)
+        string? registeredFilesSummary = null,
+        string? materialityThreshold = null,
+        string? auditFirmName = null,
+        string? confirmationDeadline = null,
+        string? letterDate = null,
+        string? balanceAsOfDate = null,
+        string? confirmationReplyEmail = null,
+        IReadOnlyList<LlmMessage>? conversationHistory = null)
     {
         // Per-run tools (e.g. ExecuteLedgerQueryTool with the run's DuckDB connection) take
         // precedence over DI-injected tools; this allows the controller to wire the correct
@@ -84,7 +93,18 @@ public sealed class AgentRunner(
         string systemPromptText, systemPromptHash;
         if (registeredFilesSummary is not null)
         {
-            systemPromptText = Phase2PromptTemplate.Replace("{{registeredFilesSummary}}", registeredFilesSummary);
+            // Phase 3: use v3 prompt when the generate_confirmation_letters tool is registered.
+            var template = effectiveTools.ContainsKey("generate_confirmation_letters")
+                ? Phase3PromptTemplate
+                : Phase2PromptTemplate;
+            systemPromptText = template
+                .Replace("{{registeredFilesSummary}}", registeredFilesSummary)
+                .Replace("{{materialityThreshold}}", materialityThreshold ?? "unconfigured")
+                .Replace("{{auditFirmName}}", auditFirmName ?? "unconfigured — ask the user before generating")
+                .Replace("{{confirmationDeadline}}", confirmationDeadline ?? "unconfigured — ask the user before generating")
+                .Replace("{{letterDate}}", letterDate ?? "today's date")
+                .Replace("{{balanceAsOfDate}}", balanceAsOfDate ?? "unconfigured — ask the user before generating")
+                .Replace("{{confirmationReplyEmail}}", confirmationReplyEmail ?? "unconfigured — ask the user before generating");
             systemPromptHash = ComputeHash(systemPromptText);
         }
         else
@@ -93,10 +113,13 @@ public sealed class AgentRunner(
             systemPromptHash = Phase1PromptHash;
         }
 
-        var messages = new List<LlmMessage>
-        {
-            new("user", BuildUserMessage(userPrompt, selectionSchema, availableFiles))
-        };
+        // Seed with any prior conversation turns (multi-turn, Option A) so the model has the
+        // context of an exchange it is continuing; the current prompt (carrying the selection
+        // schema and available files) is always the final user message.
+        var messages = new List<LlmMessage>();
+        if (conversationHistory is { Count: > 0 })
+            messages.AddRange(conversationHistory);
+        messages.Add(new("user", BuildUserMessage(userPrompt, selectionSchema, availableFiles)));
 
         var trace = new List<ToolCallTrace>();
         var totalUsage = TokenUsage.Zero;
@@ -176,6 +199,90 @@ public sealed class AgentRunner(
                         totalUsage, trace, systemPromptHash);
                 }
 
+                // Phase 3: generate_confirmation_letters is a terminal tool (D37).
+                // Execute it through the normal tool dispatch; then inspect the result to
+                // distinguish validation errors (→ R4 re-prompt) from success (→ DocumentsGenerated).
+                if (call.ToolName.Equals("generate_confirmation_letters", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!effectiveTools.TryGetValue(call.ToolName, out var genHandler))
+                    {
+                        toolResultMessages.Add("generate_confirmation_letters tool is not registered for this run");
+                        consecutiveToolFailures++;
+                        goto afterToolCall;
+                    }
+
+                    string genResult;
+                    var sw2 = System.Diagnostics.Stopwatch.StartNew();
+                    try
+                    {
+                        using var genCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        genCts.CancelAfter(TimeSpan.FromMinutes(5)); // generous timeout for file generation
+                        genResult = await genHandler.ExecuteAsync(call.ArgumentsJson, genCts.Token);
+                        sw2.Stop();
+                        trace.Add(new ToolCallTrace(call.Id, call.ToolName, call.ArgumentsJson, genResult, sw2.ElapsedMilliseconds));
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        sw2.Stop();
+                        return new RunResult(runId, RunStatus.HaltedToolFailure, null,
+                            "generate_confirmation_letters timed out.", totalUsage, trace, systemPromptHash);
+                    }
+                    catch (Exception ex)
+                    {
+                        sw2.Stop();
+                        logger.LogError(ex, "Run {RunId}: generate_confirmation_letters threw", runId);
+                        return new RunResult(runId, RunStatus.HaltedToolFailure, null,
+                            ex.Message, totalUsage, trace, systemPromptHash);
+                    }
+
+                    // Check for validation errors (R4 re-prompt rail).
+                    try
+                    {
+                        using var genDoc = System.Text.Json.JsonDocument.Parse(genResult);
+                        if (genDoc.RootElement.TryGetProperty("validation_errors", out var errsElem))
+                        {
+                            var errList = errsElem.EnumerateArray()
+                                .Select(e => e.GetString() ?? "")
+                                .Where(e => e.Length > 0)
+                                .ToList();
+
+                            var errMsg = string.Join("; ", errList);
+                            if (repromptCount >= _options.RepromptCap)
+                            {
+                                logger.LogWarning("Run {RunId}: letter generation validation failed after max re-prompts: {Errors}",
+                                    runId, errMsg);
+                                return new RunResult(runId, RunStatus.HaltedMalformedOutput, null,
+                                    $"Letter generation validation failed after max re-prompts: {errMsg}", totalUsage, trace, systemPromptHash);
+                            }
+                            repromptCount++;
+                            logger.LogWarning("Run {RunId}: letter generation validation failed (re-prompt {N}/{Cap}): {Errors}",
+                                runId, repromptCount, _options.RepromptCap, errMsg);
+                            messages.Add(new("assistant", JsonSerializer.Serialize(turn.ToolCalls)));
+                            messages.Add(new("user", $"generate_confirmation_letters validation errors. Fix and retry:\n{errMsg}"));
+                            if (onStatus != null)
+                                await onStatus($"step_{iteration}", $"Letter generation validation failed, re-prompting ({repromptCount}/{_options.RepromptCap})...", ct);
+                            goto continueLoop;
+                        }
+
+                        // Success — parse DocumentGenerationResult.
+                        if (genDoc.RootElement.TryGetProperty("_generation_result", out _))
+                        {
+                            var genDocResult = ParseGenerationResult(genDoc.RootElement);
+                            return new RunResult(runId, RunStatus.DocumentsGenerated, null, null,
+                                totalUsage, trace, systemPromptHash, genDocResult);
+                        }
+                    }
+                    catch (System.Text.Json.JsonException)
+                    {
+                        // Malformed result from tool — treat as tool failure.
+                    }
+
+                    // Fallthrough: treat as a regular tool result (shouldn't happen in normal flow).
+                    toolResultMessages.Add(genResult);
+                    consecutiveToolFailures = 0;
+                    goto afterToolCall;
+                }
+
                 // R3 per-tool timeout handled by tool itself; wrap with outer timeout
                 if (!effectiveTools.TryGetValue(call.ToolName, out var handler))
                 {
@@ -219,6 +326,7 @@ public sealed class AgentRunner(
                     }
                 }
 
+                afterToolCall:
                 if (consecutiveToolFailures >= 2)
                 {
                     return new RunResult(runId, RunStatus.HaltedToolFailure, null,
@@ -265,6 +373,38 @@ public sealed class AgentRunner(
                 sb.AppendLine($"  - `{f.FileName}` — columns: {string.Join(", ", f.Columns)}");
         }
         return sb.ToString();
+    }
+
+    static Core.LetterGeneration.DocumentGenerationResult ParseGenerationResult(
+        System.Text.Json.JsonElement root)
+    {
+        var outputFolder = root.TryGetProperty("output_folder", out var of) ? of.GetString() ?? "" : "";
+        var docs = new List<Core.LetterGeneration.GeneratedDocumentSummary>();
+        var skipped = new List<Core.LetterGeneration.SkippedDocument>();
+
+        if (root.TryGetProperty("documents", out var docsElem))
+        {
+            foreach (var d in docsElem.EnumerateArray())
+            {
+                docs.Add(new Core.LetterGeneration.GeneratedDocumentSummary(
+                    d.TryGetProperty("doc_id",       out var di) ? di.GetString() ?? "" : "",
+                    d.TryGetProperty("account_name", out var an) ? an.GetString() ?? "" : "",
+                    d.TryGetProperty("balance",      out var ba) ? ba.GetString() ?? "" : "",
+                    d.TryGetProperty("output_path",  out var op) ? op.GetString() ?? "" : ""));
+            }
+        }
+
+        if (root.TryGetProperty("skipped", out var skippedElem))
+        {
+            foreach (var s in skippedElem.EnumerateArray())
+            {
+                skipped.Add(new Core.LetterGeneration.SkippedDocument(
+                    s.TryGetProperty("account_name", out var an) ? an.GetString() ?? "" : "",
+                    s.TryGetProperty("reason",       out var re) ? re.GetString() ?? "" : ""));
+            }
+        }
+
+        return new Core.LetterGeneration.DocumentGenerationResult(docs, skipped, outputFolder);
     }
 
     static string LoadPrompt(string fileName, string fallback)

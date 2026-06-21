@@ -75,7 +75,15 @@ export function ChatPanel() {
       return;
     }
 
-    const payload = { prompt: prompt.trim(), selection: { ...selection, hasHeaders } };
+    // Multi-turn (Option A): send the prior user/assistant turns so the agent can continue an
+    // exchange (e.g. it asked a clarifying question last send). Captured before the new user turn
+    // is appended so the current prompt isn't duplicated into the history.
+    const history = useStore
+      .getState()
+      .messages.filter((m) => m.type === 'user' || m.type === 'assistant')
+      .map((m) => ({ role: m.type as 'user' | 'assistant', content: m.text }));
+
+    const payload = { prompt: prompt.trim(), selection: { ...selection, hasHeaders }, history };
 
     try {
       addMessage({ type: 'user', text: prompt.trim() });

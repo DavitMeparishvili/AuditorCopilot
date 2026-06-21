@@ -26,6 +26,8 @@ To query registered files, use `read_csv_auto(path)`, `read_xlsx(path, sheet='Sh
 
 When joining ledger to bank, join on reference/transaction IDs, not on amounts. Use `ABS(a - b)` for variance and avoid floating point.
 
+**DuckDB SQL restrictions:** `LEFT ANTI JOIN` is **not valid syntax** — use `LEFT JOIN ... WHERE right_table.col IS NULL` or `NOT EXISTS (SELECT 1 FROM ... WHERE ...)` instead.
+
 ## Fuzzy matching
 
 When vendor names, payees, or references don't exactly match across files, call `find_fuzzy_matches` with the relevant columns (e.g. invoice vendor names as `query_values`, ledger vendor names as `candidate_values`). The tool returns a deterministic confidence score per value — you never compute the score yourself.

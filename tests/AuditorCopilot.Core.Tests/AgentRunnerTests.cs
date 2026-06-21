@@ -70,6 +70,44 @@ public sealed class AgentRunnerTests
         Assert.Equal(150, result.TotalUsage.CompletionTokens);
     }
 
+    // ── Multi-turn: conversation history is seeded ahead of the current prompt ──
+
+    [Fact]
+    public async Task ConversationHistory_SeededBeforeCurrentPrompt()
+    {
+        var gateway = new CapturingGateway(new LlmTurnResult([], "ok", TokenUsage.Zero));
+        var runner = BuildRunner(gateway);
+
+        var history = new List<LlmMessage>
+        {
+            new("user", "Generate confirmation letters"),
+            new("assistant", "What is your audit firm name?"),
+        };
+
+        await runner.RunAsync("run1", "Acme & Partners LLP", Schema(), "m",
+            null, null, CancellationToken.None, conversationHistory: history);
+
+        var sent = gateway.LastRequest!.Messages;
+        Assert.Equal(3, sent.Count);
+        Assert.Equal("Generate confirmation letters", sent[0].Content);
+        Assert.Equal("assistant", sent[1].Role);
+        Assert.Equal("What is your audit firm name?", sent[1].Content);
+        // The current prompt is always the final user message and carries the selection schema.
+        Assert.Equal("user", sent[2].Role);
+        Assert.StartsWith("Acme & Partners LLP", sent[2].Content);
+    }
+
+    [Fact]
+    public async Task NoHistory_OnlyCurrentPromptSent()
+    {
+        var gateway = new CapturingGateway(new LlmTurnResult([], "ok", TokenUsage.Zero));
+        var runner = BuildRunner(gateway);
+
+        await runner.RunAsync("run1", "Find variances", Schema(), "m", null, null, CancellationToken.None);
+
+        Assert.Single(gateway.LastRequest!.Messages);
+    }
+
     // ── R1: step limit ──
 
     [Fact]
@@ -147,6 +185,17 @@ sealed class ScriptedGateway(IReadOnlyList<LlmTurnResult> turns) : ILlmGateway
     int _idx;
     public Task<LlmTurnResult> CompleteAsync(LlmRequest r, CancellationToken ct) =>
         Task.FromResult(turns[Math.Min(_idx++, turns.Count - 1)]);
+    public Task<bool> IsReachableAsync(CancellationToken ct) => Task.FromResult(true);
+}
+
+sealed class CapturingGateway(LlmTurnResult turn) : ILlmGateway
+{
+    public LlmRequest? LastRequest { get; private set; }
+    public Task<LlmTurnResult> CompleteAsync(LlmRequest r, CancellationToken ct)
+    {
+        LastRequest = r;
+        return Task.FromResult(turn);
+    }
     public Task<bool> IsReachableAsync(CancellationToken ct) => Task.FromResult(true);
 }
 

@@ -3,7 +3,7 @@ import type { CardStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from 
 
 export interface StatusMessage {
   id: string;
-  type: 'user' | 'status' | 'narration' | 'error';
+  type: 'user' | 'assistant' | 'status' | 'narration' | 'error';
   text: string;
 }
 

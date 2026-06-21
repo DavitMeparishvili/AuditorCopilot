@@ -1,13 +1,22 @@
 using ClosedXML.Excel;
+using DocumentFormat.OpenXml;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Wordprocessing;
 
 string repoRoot = FindRepoRoot();
 string goldenDir = Path.Combine(repoRoot, "tests", "fixtures", "golden");
 string ledgerCsv = Path.Combine(goldenDir, "ledger.csv");
 
-// demo.xlsx — the manual-E2E workbook (ledger on a "Recon" sheet).
-WriteWorkbook(Path.Combine(goldenDir, "demo.xlsx"), "Recon");
-// ledger.xlsx — faithful mirror of ledger.csv so read_xlsx totals match the CSV path (T-201/§5).
-WriteWorkbook(Path.Combine(goldenDir, "ledger.xlsx"), "Sheet1");
+TryWrite("demo.xlsx",  () => WriteWorkbook(Path.Combine(goldenDir, "demo.xlsx"),  "Recon"));
+TryWrite("ledger.xlsx", () => WriteWorkbook(Path.Combine(goldenDir, "ledger.xlsx"), "Sheet1"));
+TryWrite("letter_template.docx",
+    () => WriteLetterTemplate(Path.Combine(goldenDir, "confirmation_letters", "letter_template.docx")));
+
+static void TryWrite(string label, Action write)
+{
+    try { write(); }
+    catch (IOException ex) { Console.WriteLine($"SKIPPED {label} (file in use): {ex.Message}"); }
+}
 
 void WriteWorkbook(string outputXlsx, string sheetName)
 {
@@ -57,6 +66,56 @@ void WriteWorkbook(string outputXlsx, string sheetName)
 
     workbook.SaveAs(outputXlsx);
     Console.WriteLine($"Wrote {row - 2} data rows → {outputXlsx}");
+}
+
+void WriteLetterTemplate(string outputPath)
+{
+    Directory.CreateDirectory(Path.GetDirectoryName(outputPath)!);
+
+    using var doc = WordprocessingDocument.Create(outputPath, WordprocessingDocumentType.Document);
+    var main = doc.AddMainDocumentPart();
+    var body = new Body();
+
+    // Each paragraph is a natural section of the letter.
+    // All {{Placeholder}} tokens are in a single run per paragraph — no split-run issue.
+    var paragraphs = new[]
+    {
+        "{{LetterDate}}",
+        "",
+        "{{ContactName}}",
+        "{{AccountName}}",
+        "{{Address}}",
+        "",
+        "Dear {{ContactName}},",
+        "",
+        "As part of our annual audit, we are requesting confirmation of the balance " +
+            "shown in our records as at {{BalanceAsOfDate}}.",
+        "",
+        "Our records show the following outstanding balance for account {{AccountRef}}:",
+        "",
+        "    Balance: {{Balance}}  (as of {{BalanceAsOfDate}})",
+        "",
+        "Please confirm whether the above balance agrees with your records as at " +
+            "{{BalanceAsOfDate}}. If there are any differences, please provide details.",
+        "",
+        "Please reply by {{ConfirmationDeadline}} to {{ConfirmationReplyEmail}}.",
+        "",
+        "Yours faithfully,",
+        "",
+        "{{AuditFirmName}}",
+    };
+
+    foreach (var text in paragraphs)
+    {
+        var para = new Paragraph();
+        if (text.Length > 0)
+            para.AppendChild(new Run(new Text(text) { Space = SpaceProcessingModeValues.Preserve }));
+        body.AppendChild(para);
+    }
+
+    main.Document = new Document(body);
+    main.Document.Save();
+    Console.WriteLine($"Wrote letter template → {outputPath}");
 }
 
 static string FindRepoRoot()
