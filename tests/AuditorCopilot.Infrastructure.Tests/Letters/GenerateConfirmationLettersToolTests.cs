@@ -45,7 +45,8 @@ public sealed class GenerateConfirmationLettersToolTests : IDisposable
         var factory = new DuckDbConnectionFactory(Options.Create(new DuckOptions()), new AccountingFormatNormalizer());
         var inspector = new SchemaInspector(factory, guard);
         _registry = new SourceFileRegistry(auditOpts, guard, inspector,
-            Options.Create(new FilesOptions()), NullLogger<SourceFileRegistry>.Instance);
+            Options.Create(new FilesOptions()), _auditStore,
+            NullLogger<SourceFileRegistry>.Instance);
 
         var templatePath = Path.Combine(_root, "template.docx");
         CreateTemplate(templatePath);
@@ -187,6 +188,116 @@ public sealed class GenerateConfirmationLettersToolTests : IDisposable
 
         var errors = await ExecuteAndGetValidationErrors(args);
         Assert.Contains(errors, e => e.Contains("letter_date"));
+    }
+
+    // ─── Binding path (Phase 3.5) ─────────────────────────────────────────────────────
+
+    [Fact]
+    public async Task Execute_WithBindings_NoFieldsNeeded_GeneratesLetters()
+    {
+        // Set full column bindings on the template.
+        var bindings = new AuditorCopilot.Core.LetterGeneration.TemplateBindingSet(
+            TemplateFields.Select(f => new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                f,
+                AuditorCopilot.Core.LetterGeneration.BindingSource.Column,
+                Ref: f.ToLowerInvariant())).ToList());
+        _registry.SetBindings(_templateFileId, bindings);
+
+        // Inject rows directly (simulates data-source binding result or agent-supplied rows).
+        var rows = new List<IReadOnlyDictionary<string, string>>
+        {
+            TemplateFields.ToDictionary(f => f.ToLowerInvariant(), f => $"v-{f}") as IReadOnlyDictionary<string, string>,
+        };
+
+        // Build the binding-path arguments (no fields[] required).
+        var args = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            template_file_id = _templateFileId,
+        });
+
+        // Inject rows via the test escape hatch.
+        _tool.OverrideRows = rows;
+        var result = await _tool.ExecuteAsync(args, default);
+        var root = System.Text.Json.JsonDocument.Parse(result).RootElement;
+
+        Assert.True(root.GetProperty("_generation_result").GetBoolean());
+        Assert.Equal(1, root.GetProperty("generated_count").GetInt32());
+    }
+
+    [Fact]
+    public async Task Execute_WithBindings_UnresolvedAsk_ReturnsNeedsInput()
+    {
+        var bindings = new AuditorCopilot.Core.LetterGeneration.TemplateBindingSet(
+            TemplateFields.Select(f => f == "AuditFirmName"
+                ? new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Ask)
+                : new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Column,
+                    Ref: f.ToLowerInvariant())).ToList());
+        _registry.SetBindings(_templateFileId, bindings);
+
+        var rows = new List<IReadOnlyDictionary<string, string>>
+        {
+            TemplateFields.ToDictionary(f => f.ToLowerInvariant(), f => $"v-{f}") as IReadOnlyDictionary<string, string>,
+        };
+        _tool.OverrideRows = rows;
+
+        var args = System.Text.Json.JsonSerializer.Serialize(new { template_file_id = _templateFileId });
+        var result = await _tool.ExecuteAsync(args, default);
+        var root = System.Text.Json.JsonDocument.Parse(result).RootElement;
+
+        Assert.True(root.GetProperty("needs_input").GetBoolean());
+        var askFields = root.GetProperty("ask_fields").EnumerateArray()
+            .Select(e => e.GetString() ?? "").ToList();
+        Assert.Contains("AuditFirmName", askFields);
+    }
+
+    [Fact]
+    public async Task Execute_WithBindings_UnboundField_ReturnsValidationError()
+    {
+        // Keep one field Unbound — should block generation.
+        var bindings = new AuditorCopilot.Core.LetterGeneration.TemplateBindingSet(
+            TemplateFields.Select(f => f == "Balance"
+                ? new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Column,
+                    Ref: "balance")
+                : new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Unbound)).ToList());
+        _registry.SetBindings(_templateFileId, bindings);
+
+        _tool.OverrideRows = [TemplateFields.ToDictionary(f => f.ToLowerInvariant(), f => "v")
+            as IReadOnlyDictionary<string, string>];
+
+        var args = System.Text.Json.JsonSerializer.Serialize(new { template_file_id = _templateFileId });
+        var errors = await ExecuteAndGetValidationErrors(args);
+        Assert.Contains(errors, e => e.Contains("unbound"));
+    }
+
+    [Fact]
+    public async Task Execute_WithBindings_AskAnswerProvided_GeneratesLetters()
+    {
+        var bindings = new AuditorCopilot.Core.LetterGeneration.TemplateBindingSet(
+            TemplateFields.Select(f => f == "AuditFirmName"
+                ? new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Ask)
+                : new AuditorCopilot.Core.LetterGeneration.TemplateBinding(
+                    f, AuditorCopilot.Core.LetterGeneration.BindingSource.Column,
+                    Ref: f.ToLowerInvariant())).ToList());
+        _registry.SetBindings(_templateFileId, bindings);
+
+        _tool.OverrideRows = [TemplateFields.ToDictionary(f => f.ToLowerInvariant(), f => $"v-{f}")
+            as IReadOnlyDictionary<string, string>];
+
+        var args = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            template_file_id = _templateFileId,
+            ask_answers = new[] { new { name = "AuditFirmName", value = "Acme Audit LLP" } },
+        });
+        var result = await _tool.ExecuteAsync(args, default);
+        var root = System.Text.Json.JsonDocument.Parse(result).RootElement;
+
+        Assert.True(root.GetProperty("_generation_result").GetBoolean());
+        Assert.Equal(1, root.GetProperty("generated_count").GetInt32());
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────────────────

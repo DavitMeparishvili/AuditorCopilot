@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 2,
+  "fields": [
+    { "name": "AccountName",          "source": "column", "ref": "account_name" },
+    { "name": "AccountRef",           "source": "column", "ref": "account_ref" },
+    { "name": "Address",              "source": "column", "ref": "address" },
+    { "name": "AuditFirmName",        "source": "const",  "value": "Test Audit Firm LLP" },
+    { "name": "Balance",              "source": "column", "ref": "balance", "format": "currency" },
+    { "name": "BalanceAsOfDate",      "source": "const",  "value": "December 31, 2025" },
+    { "name": "ConfirmationDeadline", "source": "today",  "offsetDays": 14 },
+    { "name": "ConfirmationReplyEmail", "source": "ask",  "askPrompt": "What reply-to email should the confirmations use?" },
+    { "name": "ContactName",          "source": "column", "ref": "contact_name" },
+    { "name": "LetterDate",           "source": "today" }
+  ],
+  "dataSource": {
+    "fileId": "REPLACE_WITH_AR_AGING_FILE_ID",
+    "filter": "normalize_amount(CAST(balance AS VARCHAR)) > :materiality"
+  }
+}

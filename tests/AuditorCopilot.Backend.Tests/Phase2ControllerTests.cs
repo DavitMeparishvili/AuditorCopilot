@@ -31,7 +31,7 @@ public sealed class Phase2ControllerTests : IDisposable
         var factory = new DuckDbConnectionFactory(Options.Create(new DuckOptions()), new AccountingFormatNormalizer());
         var inspector = new SchemaInspector(factory, guard);
         _registry = new SourceFileRegistry(auditOpts, guard, inspector,
-            Options.Create(new FilesOptions()), NullLogger<SourceFileRegistry>.Instance);
+            Options.Create(new FilesOptions()), _audit, NullLogger<SourceFileRegistry>.Instance);
     }
 
     string WriteCsv(string name, string content)

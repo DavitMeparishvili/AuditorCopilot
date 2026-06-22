@@ -91,7 +91,16 @@ builder.Services.AddSingleton<TieOutEngine>();
 builder.Services.AddSingleton<TemplateEngine>();
 builder.Services.AddSingleton<GeneratedDocumentStore>();
 builder.Services.AddSingleton<DocumentGenerator>();
-builder.Services.AddSingleton<GenerateConfirmationLettersTool>();
+// Phase 3.5: wire ReconciliationOptions and DuckDbConnectionFactory for binding-path row queries.
+builder.Services.AddSingleton<GenerateConfirmationLettersTool>(sp =>
+    new AuditorCopilot.Infrastructure.Letters.GenerateConfirmationLettersTool(
+        sp.GetRequiredService<AuditorCopilot.Infrastructure.Letters.DocumentGenerator>(),
+        sp.GetRequiredService<AuditorCopilot.Infrastructure.Files.SourceFileRegistry>(),
+        sp.GetRequiredService<AuditorCopilot.Infrastructure.DuckDb.SqlGuard>(),
+        sp.GetRequiredService<IOptions<AuditorCopilot.Core.LetterGeneration.LettersOptions>>(),
+        sp.GetRequiredService<ILogger<AuditorCopilot.Infrastructure.Letters.GenerateConfirmationLettersTool>>(),
+        sp.GetService<IOptions<AuditorCopilot.Core.Reconciliation.ReconciliationOptions>>(),
+        sp.GetRequiredService<AuditorCopilot.Infrastructure.DuckDb.DuckDbConnectionFactory>()));
 
 // SqlGuard — scoped to engagement root
 builder.Services.AddSingleton<SqlGuard>(sp =>

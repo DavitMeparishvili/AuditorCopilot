@@ -1,4 +1,5 @@
 using AuditorCopilot.Backend.Hubs;
+using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Infrastructure.Files;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
@@ -37,7 +38,6 @@ public sealed class FilesController(
         }
         catch (InvalidOperationException ex)
         {
-            // capacity limit
             return BadRequest(Error("VALIDATION", ex.Message));
         }
         catch (Exception ex)
@@ -67,6 +67,84 @@ public sealed class FilesController(
         return NoContent();
     }
 
+    // ── Phase 3.5: bindings endpoints ────────────────────────────────────────────
+
+    /// <summary>GET /api/files/{id}/bindings — returns the template's TemplateBindingSet.</summary>
+    [HttpGet("{id}/bindings")]
+    public IActionResult GetBindings(string id)
+    {
+        var bindings = registry.GetBindings(id);
+        if (bindings is null)
+        {
+            // Distinguish "not found" from "not a template".
+            var file = registry.Get(id);
+            if (file is null)
+                return NotFound(Error("NOT_FOUND", "No registered file with that id"));
+            return BadRequest(Error("VALIDATION", $"File '{id}' is not a template"));
+        }
+        return Ok(BindingsDto(bindings));
+    }
+
+    /// <summary>
+    /// PUT /api/files/{id}/bindings — replace bindings.
+    /// Validates every field name is a live placeholder; appends audit entry (D47).
+    /// </summary>
+    [HttpPut("{id}/bindings")]
+    public IActionResult PutBindings(string id, [FromBody] BindingsRequest req)
+    {
+        if (req is null)
+            return BadRequest(Error("VALIDATION", "Request body is required"));
+
+        // Reconstruct TemplateBindingSet from the request DTO.
+        var fields = (req.Fields ?? []).Select(f => new TemplateBinding(
+            f.Name ?? "",
+            ParseSource(f.Source),
+            f.Ref,
+            f.Value,
+            f.OffsetDays,
+            f.Format,
+            f.AskPrompt)).ToList();
+
+        DataSourceBinding? dataSource = null;
+        if (req.DataSource is not null && !string.IsNullOrWhiteSpace(req.DataSource.FileId))
+            dataSource = new DataSourceBinding(req.DataSource.FileId, req.DataSource.Filter);
+
+        var bindingSet = new TemplateBindingSet(fields, dataSource);
+
+        // Validate field names are non-empty before hitting the registry.
+        var blank = fields.Where(f => string.IsNullOrWhiteSpace(f.Name)).ToList();
+        if (blank.Count > 0)
+            return BadRequest(Error("VALIDATION", "All binding fields must have a non-empty name"));
+
+        var userId = HttpContext.Items["UserId"] as string ?? "unknown";
+
+        try
+        {
+            registry.SetBindings(id, bindingSet, userId);
+        }
+        catch (KeyNotFoundException)
+        {
+            return NotFound(Error("NOT_FOUND", "No registered file with that id"));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(Error("VALIDATION", ex.Message));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(Error("VALIDATION", ex.Message));
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to update bindings for {Id}", id);
+            return StatusCode(500, Error("SERVER_ERROR", "Could not update bindings: " + ex.Message));
+        }
+
+        return Ok(BindingsDto(bindingSet));
+    }
+
+    // ── DTOs ──────────────────────────────────────────────────────────────────────
+
     static object Dto(SourceFileRecord r) => new
     {
         id = r.Id,
@@ -80,6 +158,35 @@ public sealed class FilesController(
         added_at = r.AddedAt,
     };
 
+    static object BindingsDto(TemplateBindingSet b) => new
+    {
+        schema_version = 2,
+        fields = b.Fields.Select(f => new
+        {
+            name       = f.Name,
+            source     = f.Source.ToString().ToLowerInvariant(),
+            @ref       = f.Ref,
+            value      = f.Value,
+            offsetDays = f.OffsetDays,
+            format     = f.Format,
+            askPrompt  = f.AskPrompt,
+        }).ToList(),
+        data_source = b.DataSource is not null ? new
+        {
+            file_id = b.DataSource.FileId,
+            filter  = b.DataSource.Filter,
+        } : null,
+    };
+
+    static BindingSource ParseSource(string? s) => s?.ToLowerInvariant() switch
+    {
+        "column" => BindingSource.Column,
+        "const"  => BindingSource.Const,
+        "today"  => BindingSource.Today,
+        "ask"    => BindingSource.Ask,
+        _        => BindingSource.Unbound,
+    };
+
     static object Error(string code, string message) => new { error = new { code, message } };
 }
 
@@ -87,4 +194,27 @@ public sealed class RegisterFileRequest
 {
     public string FilePath { get; set; } = "";
     public string? Kind { get; set; }
+}
+
+public sealed class BindingFieldRequest
+{
+    public string? Name { get; set; }
+    public string? Source { get; set; }
+    public string? Ref { get; set; }
+    public string? Value { get; set; }
+    public int? OffsetDays { get; set; }
+    public string? Format { get; set; }
+    public string? AskPrompt { get; set; }
+}
+
+public sealed class DataSourceRequest
+{
+    public string? FileId { get; set; }
+    public string? Filter { get; set; }
+}
+
+public sealed class BindingsRequest
+{
+    public List<BindingFieldRequest>? Fields { get; set; }
+    public DataSourceRequest? DataSource { get; set; }
 }

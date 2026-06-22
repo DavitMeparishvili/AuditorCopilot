@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { useStore } from '../store/useStore';
 import { registerFile, removeFile } from '../api/client';
-import type { FileKind } from '../types';
+import { TemplateParametersPanel } from './TemplateParametersPanel';
+import type { FileKind, SourceFile } from '../types';
 
 const s: Record<string, React.CSSProperties> = {
   container: { padding: '8px 12px', borderBottom: '1px solid #EDEBE9' },
@@ -13,6 +14,7 @@ const s: Record<string, React.CSSProperties> = {
   kind: { color: '#605E5C', fontSize: 11 },
   staleLabel: { color: '#E8A200', fontSize: 11 },
   removeBtn: { background: 'none', border: 'none', color: '#A4262C', cursor: 'pointer', fontSize: 12 },
+  configBtn: { background: 'none', border: 'none', color: '#0078D4', cursor: 'pointer', fontSize: 11, textDecoration: 'underline', padding: 0 },
   addBtn: { background: 'none', border: 'none', color: '#0078D4', cursor: 'pointer', fontSize: 12, padding: 0, marginTop: 4 },
   form: { display: 'flex', gap: 4, marginTop: 6, flexWrap: 'wrap' },
   input: { flex: 1, minWidth: 140, fontSize: 12, padding: '3px 6px' },
@@ -29,6 +31,7 @@ export function SourceDocumentList() {
   const [path, setPath] = useState('');
   const [kind, setKind] = useState<FileKind>('ledger');
   const [err, setErr] = useState<string | null>(null);
+  const [configuringFile, setConfiguringFile] = useState<SourceFile | null>(null);
 
   const handleAdd = async () => {
     setErr(null);
@@ -63,11 +66,27 @@ export function SourceDocumentList() {
           <span style={f.isStale ? s.staleLabel : s.dotFresh} data-testid={`stale-${f.id}`}>
             {f.isStale ? '⚠ stale' : '✓ fresh'}
           </span>
+          {f.kind === 'template' && (
+            <button
+              style={s.configBtn}
+              onClick={() => setConfiguringFile(configuringFile?.id === f.id ? null : f)}
+              data-testid={`configure-${f.id}`}
+            >
+              {configuringFile?.id === f.id ? 'Close' : 'Configure'}
+            </button>
+          )}
           <button style={s.removeBtn} onClick={() => handleRemove(f.id, f.fileName)} data-testid={`remove-${f.id}`}>
             ✕
           </button>
         </div>
       ))}
+
+      {configuringFile && (
+        <TemplateParametersPanel
+          file={configuringFile}
+          onSaved={() => setConfiguringFile(null)}
+        />
+      )}
 
       {!adding && (
         <button style={s.addBtn} onClick={() => setAdding(true)} data-testid="add-file-toggle">

@@ -12,6 +12,7 @@ public sealed class SourceFileRegistryTests : IDisposable
     readonly string _root;
     readonly string _dbPath;
     readonly SourceFileRegistry _registry;
+    readonly AuditStore _auditStore;
     readonly MigrationRunner _migrations;
 
     public SourceFileRegistryTests()
@@ -24,11 +25,14 @@ public sealed class SourceFileRegistryTests : IDisposable
         _migrations = new MigrationRunner(auditOpts, NullLogger<MigrationRunner>.Instance);
         _migrations.Apply();
 
+        _auditStore = new AuditStore(auditOpts, NullLogger<AuditStore>.Instance);
+
         var guard = new SqlGuard(_root, 100_000);
         var factory = new DuckDbConnectionFactory(Options.Create(new DuckOptions()), new AccountingFormatNormalizer());
         var inspector = new SchemaInspector(factory, guard);
         _registry = new SourceFileRegistry(auditOpts, guard, inspector,
-            Options.Create(new FilesOptions()), NullLogger<SourceFileRegistry>.Instance);
+            Options.Create(new FilesOptions()), _auditStore,
+            NullLogger<SourceFileRegistry>.Instance);
     }
 
     string WriteCsv(string name, string content)
@@ -104,6 +108,7 @@ public sealed class SourceFileRegistryTests : IDisposable
     public void Dispose()
     {
         _registry.Dispose();
+        _auditStore.Dispose();
         try { Directory.Delete(_root, true); } catch { /* ignore */ }
     }
 }

@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using AuditorCopilot.Core.Agent;
 using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Core.Models;
+using AuditorCopilot.Core.Reconciliation;
 using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Files;
 using Microsoft.Extensions.Logging;
@@ -13,7 +14,10 @@ namespace AuditorCopilot.Infrastructure.Letters;
 /// <summary>
 /// Terminal tool that generates one confirmation letter .docx per account entry (§4.3, D37).
 /// Calling this ends the agent run with <see cref="RunStatus.DocumentsGenerated"/>.
-/// Validation errors are returned as a VALIDATION result JSON for the R4 re-prompt rail.
+///
+/// Phase 3.5: when the template has configured bindings the <see cref="MergeFieldResolver"/>
+/// fills all fields deterministically; the LLM never maps columns to placeholders (D42).
+/// For templates with no bindings the legacy <c>fields[]</c> flat-array path is used.
 /// </summary>
 public sealed class GenerateConfirmationLettersTool : IToolHandler
 {
@@ -21,9 +25,11 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
     readonly SourceFileRegistry _registry;
     readonly SqlGuard _sqlGuard;
     readonly LettersOptions _options;
+    readonly ReconciliationOptions? _reconciliationOptions;
+    readonly DuckDbConnectionFactory? _duckFactory;
     readonly ILogger<GenerateConfirmationLettersTool> _logger;
-    // Stateless; used to re-scan the live template so validation matches what Generate enforces.
     readonly TemplateEngine _templateEngine = new();
+    readonly MergeFieldResolver _resolver = new();
 
     // Set per-run by AuditController before the agent loop starts.
     public string RunId     { get; set; } = "";
@@ -31,32 +37,41 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
     public string ModelUsed { get; set; } = "";
     public IProgress<string>? Progress { get; set; }
 
+    /// <summary>
+    /// Override row data for testing the binding path without a live data-source binding.
+    /// When non-null, the resolver uses these rows instead of a D48 query.
+    /// </summary>
+    public IReadOnlyList<IReadOnlyDictionary<string, string>>? OverrideRows { get; set; }
+
     public GenerateConfirmationLettersTool(
         DocumentGenerator generator,
         SourceFileRegistry registry,
         SqlGuard sqlGuard,
         IOptions<LettersOptions> lettersOptions,
-        ILogger<GenerateConfirmationLettersTool> logger)
+        ILogger<GenerateConfirmationLettersTool> logger,
+        IOptions<ReconciliationOptions>? reconciliationOptions = null,
+        DuckDbConnectionFactory? duckFactory = null)
     {
         _generator = generator;
         _registry  = registry;
         _sqlGuard  = sqlGuard;
         _options   = lettersOptions.Value;
         _logger    = logger;
+        _reconciliationOptions = reconciliationOptions?.Value;
+        _duckFactory = duckFactory;
     }
 
     public string ToolName => "generate_confirmation_letters";
 
-    // Flat schema — one level of nesting only, mirroring emit_proposals. Gemini reliably
-    // returns MALFORMED_FUNCTION_CALL on open-ended objects (additionalProperties maps) and
-    // on objects nested inside array items. Merge fields are therefore passed as a single flat
-    // array of scalar-only {letter_index, field_name, field_value} rows, regrouped per-letter
-    // server-side in ExecuteAsync.
+    // Combined schema: supports both the binding path (ask_answers) and the legacy path (fields[]).
+    // Flat — one level of nesting only; Gemini reliably fails on open-ended objects and objects
+    // nested inside array items (MALFORMED_FUNCTION_CALL).
     public ToolDefinition Definition => new(
         ToolName,
-        "Generates one confirmation letter .docx per letter. " +
+        "Generates one confirmation letter .docx per account. " +
         "Terminal — calling this ends the run. " +
-        "Use only after execute_ledger_query has returned the filtered accounts.",
+        "When bindings are configured use only template_file_id and ask_answers. " +
+        "When no bindings are configured supply letter_date and fields[] as in Phase 3.",
         """
         {
           "type": "object",
@@ -67,47 +82,51 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
             },
             "letter_date": {
               "type": "string",
-              "description": "ISO date (YYYY-MM-DD) used to populate LetterDate-style fields"
+              "description": "ISO date (YYYY-MM-DD); required when no bindings are configured on the template"
             },
-            "fields": {
+            "ask_answers": {
               "type": "array",
-              "description": "Flat list of every merge-field value for every letter. One array entry per (letter, placeholder). Group entries into letters with letter_index: all entries that share a letter_index produce one .docx. Provide every required merge field for every letter.",
+              "description": "Answers to ask-type binding fields returned by the server in a previous needs_input response. One entry per ask field.",
               "items": {
                 "type": "object",
                 "properties": {
-                  "letter_index": { "type": "integer", "description": "1-based number identifying the letter this field belongs to. All fields for the same account share one letter_index (1 for the first account, 2 for the second, and so on)." },
-                  "field_name":   { "type": "string", "description": "PascalCase placeholder name from the template, e.g. AccountName" },
-                  "field_value":  { "type": "string", "description": "Replacement text for this placeholder" }
+                  "name":  { "type": "string", "description": "Placeholder name, e.g. ConfirmationReplyEmail" },
+                  "value": { "type": "string", "description": "The answer value" }
+                },
+                "required": ["name", "value"]
+              }
+            },
+            "fields": {
+              "type": "array",
+              "description": "Legacy only — flat merge-field values when no bindings are configured on the template. One entry per (letter, placeholder).",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "letter_index": { "type": "integer", "description": "1-based letter number" },
+                  "field_name":   { "type": "string",  "description": "PascalCase placeholder name" },
+                  "field_value":  { "type": "string",  "description": "Replacement text" }
                 },
                 "required": ["letter_index", "field_name", "field_value"]
               }
             }
           },
-          "required": ["template_file_id", "letter_date", "fields"]
+          "required": ["template_file_id"]
         }
         """);
 
-    /// <summary>
-    /// Executes the tool. Returns either a validation-error JSON
-    /// (<c>{"validation_errors":[...]}</c>) or a success JSON marked with
-    /// <c>"_generation_result":true</c> that AgentRunner uses to exit the loop.
-    /// </summary>
     public async Task<string> ExecuteAsync(string argumentsJson, CancellationToken ct)
     {
-        // Parse arguments.
         JsonNode? root;
         try { root = JsonNode.Parse(argumentsJson); }
         catch { return ValidationError("Invalid JSON arguments"); }
 
         var templateFileId = root?["template_file_id"]?.GetValue<string>();
-        var letterDate     = root?["letter_date"]?.GetValue<string>();
-        var fieldsNode     = root?["fields"]?.AsArray();
-
         var errors = new List<string>();
 
-        // 1. Validate template_file_id.
+        // 1. Validate template.
         string? templatePath = null;
         IReadOnlySet<string> templatePlaceholders = new SortedSet<string>();
+        TemplateBindingSet? bindings = null;
 
         if (string.IsNullOrWhiteSpace(templateFileId))
         {
@@ -116,18 +135,14 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
         else
         {
             var templateFile = _registry.Get(templateFileId);
-            if (templateFile == null)
+            if (templateFile is null)
                 errors.Add($"template_file_id '{templateFileId}' not found in source_files");
             else if (!string.Equals(templateFile.Kind, "template", StringComparison.OrdinalIgnoreCase))
                 errors.Add($"template_file_id '{templateFileId}' has kind '{templateFile.Kind}', expected 'template'");
             else
             {
                 templatePath = templateFile.FilePath;
-                // Validate required merge fields against the LIVE template file, not the registry's
-                // stored schema. The registry can be stale (file changed since registration), and
-                // TemplateEngine.Generate re-scans the live file — so reading it here keeps tool
-                // validation consistent with generation. A divergence then surfaces as a clean
-                // re-prompt (naming the missing fields) instead of an all-skip failure at generate time.
+                bindings = templateFile.Bindings ?? _registry.GetBindings(templateFileId);
                 try
                 {
                     templatePlaceholders = _templateEngine.GetPlaceholders(templatePath);
@@ -139,45 +154,240 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
             }
         }
 
-        // 2. Validate letter_date.
+        if (errors.Count > 0)
+            return ValidationError(string.Join("; ", errors));
+
+        // 2. Choose path: binding-driven or legacy.
+        bool useBindings = bindings is not null && bindings.HasAnyBound;
+
+        if (useBindings)
+            return await ExecuteBindingPathAsync(root!, templatePath!, templateFileId!, bindings!, templatePlaceholders, ct);
+        else
+            return await ExecuteLegacyPathAsync(root!, templatePath!, templateFileId!, templatePlaceholders, ct);
+    }
+
+    // ── Binding path (Phase 3.5) ──────────────────────────────────────────────────
+
+    async Task<string> ExecuteBindingPathAsync(
+        JsonNode args,
+        string templatePath,
+        string templateFileId,
+        TemplateBindingSet bindings,
+        IReadOnlySet<string> livePlaceholders,
+        CancellationToken ct)
+    {
+        var errors = new List<string>();
+
+        // Parse ask_answers.
+        var askAnswers = new Dictionary<string, string>(StringComparer.Ordinal);
+        var answersNode = args["ask_answers"]?.AsArray();
+        if (answersNode is not null)
+        {
+            foreach (var item in answersNode)
+            {
+                var name  = item?["name"]?.GetValue<string>();
+                var value = item?["value"]?.GetValue<string>() ?? "";
+                if (!string.IsNullOrWhiteSpace(name))
+                    askAnswers[name] = value;
+            }
+        }
+
+        // Validate all bound field names still match live template (live scan is authoritative).
+        var missingInLive = bindings.Fields
+            .Where(f => f.Source != BindingSource.Unbound && !livePlaceholders.Contains(f.Name))
+            .Select(f => f.Name)
+            .OrderBy(n => n)
+            .ToList();
+        if (missingInLive.Count > 0)
+            errors.Add($"binding fields no longer in live template: {string.Join(", ", missingInLive)}");
+
+        // Validate the binding set covers every live placeholder — a partial binding set would
+        // pass the resolver but fail at generation when TemplateEngine finds missing merge fields.
+        var bindingNames = bindings.Fields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var notInBindings = livePlaceholders
+            .Where(n => !bindingNames.Contains(n))
+            .OrderBy(n => n)
+            .ToList();
+        if (notInBindings.Count > 0)
+            errors.Add($"template placeholders not configured in binding set: {string.Join(", ", notInBindings)}. " +
+                       "Open Template Parameters and set a source for every field.");
+
+        if (errors.Count > 0)
+            return ValidationError(string.Join("; ", errors));
+
+        // Obtain rows.
+        var rows = await GetRowsAsync(bindings, ct);
+        if (rows is null)
+            return ValidationError(
+                "template has Column bindings but no data-source binding is configured and no rows were injected; " +
+                "set a data-source binding in the Template Parameters panel");
+
+        // Build resolve context.
+        var configConstants = BuildConfigConstants();
+        var ctx = new ResolveContext(DateOnly.FromDateTime(DateTime.UtcNow), configConstants, askAnswers);
+
+        // Resolve.
+        var result = _resolver.Resolve(bindings, rows, ctx);
+
+        if (result.Errors.Count > 0)
+            return ValidationError(string.Join("; ", result.Errors));
+
+        if (result.UnresolvedAsks.Count > 0)
+        {
+            // Return needs_input so the agent asks the user (D44).
+            return JsonSerializer.Serialize(new
+            {
+                needs_input = true,
+                ask_fields = result.UnresolvedAsks.ToArray(),
+                message = $"I need the following information before generating the letters: {string.Join(", ", result.UnresolvedAsks)}. " +
+                          "Please provide the values and I will retry.",
+            });
+        }
+
+        if (result.Letters.Count == 0)
+            return ValidationError("no accounts to generate letters for (empty row set)");
+
+        if (result.Letters.Count > _options.MaxAccountsPerRun)
+            return ValidationError(
+                $"letter count {result.Letters.Count} exceeds Letters:MaxAccountsPerRun ({_options.MaxAccountsPerRun})");
+
+        // Build LetterAccount list.
+        var accounts = result.Letters
+            .Select(mergeFields => new LetterAccount { MergeFields = new Dictionary<string, string>(mergeFields) })
+            .ToList();
+
+        // Generate.
+        return await GenerateAndReturnAsync(templatePath, templateFileId, accounts, ct);
+    }
+
+    async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>?> GetRowsAsync(
+        TemplateBindingSet bindings,
+        CancellationToken ct)
+    {
+        // Test injection takes precedence.
+        if (OverrideRows is not null)
+            return OverrideRows;
+
+        // If no column bindings exist, rows are not needed.
+        bool needsRows = bindings.Fields.Any(f => f.Source == BindingSource.Column);
+        if (!needsRows)
+            return Array.Empty<IReadOnlyDictionary<string, string>>();
+
+        // D48: data-source binding.
+        if (bindings.DataSource is not null && _duckFactory is not null)
+        {
+            var dsFile = _registry.Get(bindings.DataSource.FileId);
+            if (dsFile is null)
+                return null;
+
+            return await RunDataSourceQueryAsync(dsFile.FilePath, bindings.DataSource.Filter, ct);
+        }
+
+        return null; // caller will return a validation error
+    }
+
+    async Task<IReadOnlyList<IReadOnlyDictionary<string, string>>> RunDataSourceQueryAsync(
+        string filePath,
+        string? filter,
+        CancellationToken ct)
+    {
+        var escapedPath = filePath.Replace('\\', '/').Replace("'", "''");
+        var readFn = Path.GetExtension(filePath).ToLowerInvariant() switch
+        {
+            ".xlsx"    => "read_xlsx",
+            ".parquet" => "read_parquet",
+            _          => "read_csv_auto",
+        };
+
+        var sql = $"SELECT * FROM {readFn}('{escapedPath}')";
+
+        if (!string.IsNullOrWhiteSpace(filter))
+        {
+            // Substitute :materiality with the configured threshold (safe: decimal value only).
+            var materialityStr = _reconciliationOptions?.MaterialityThreshold.HasValue == true
+                ? _reconciliationOptions.MaterialityThreshold.Value.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)
+                : "0";
+            var substituted = filter.Replace(":materiality", materialityStr,
+                StringComparison.OrdinalIgnoreCase);
+            sql += $" WHERE {substituted}";
+        }
+
+        await Task.Yield(); // ensure async context
+
+        using var conn = _duckFactory!.CreateRunConnection();
+        var rows = new List<IReadOnlyDictionary<string, string>>();
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        ct.ThrowIfCancellationRequested();
+
+        using var reader = cmd.ExecuteReader();
+        var colNames = Enumerable.Range(0, reader.FieldCount)
+            .Select(i => reader.GetName(i))
+            .ToArray();
+
+        while (reader.Read())
+        {
+            var row = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < colNames.Length; i++)
+                row[colNames[i]] = reader.IsDBNull(i) ? "" : reader.GetValue(i)?.ToString() ?? "";
+            rows.Add(row);
+        }
+
+        return rows;
+    }
+
+    IReadOnlyDictionary<string, string> BuildConfigConstants()
+    {
+        var d = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (_options.AuditFirmName is not null)
+            d["Letters:AuditFirmName"] = _options.AuditFirmName;
+        if (_options.BalanceAsOfDate is not null)
+            d["Letters:BalanceAsOfDate"] = _options.BalanceAsOfDate;
+        if (_options.ConfirmationReplyEmail is not null)
+            d["Letters:ConfirmationReplyEmail"] = _options.ConfirmationReplyEmail;
+        d["Letters:ConfirmationDeadlineDays"] = _options.ConfirmationDeadlineDays.ToString();
+        return d;
+    }
+
+    // ── Legacy path (Phase 3) ─────────────────────────────────────────────────────
+
+    async Task<string> ExecuteLegacyPathAsync(
+        JsonNode args,
+        string templatePath,
+        string templateFileId,
+        IReadOnlySet<string> templatePlaceholders,
+        CancellationToken ct)
+    {
+        var errors = new List<string>();
+
+        var letterDate = args["letter_date"]?.GetValue<string>();
+        var fieldsNode = args["fields"]?.AsArray();
+
         if (string.IsNullOrWhiteSpace(letterDate))
-            errors.Add("letter_date is required");
+            errors.Add("letter_date is required when no bindings are configured");
         else if (!DateOnly.TryParseExact(letterDate, "yyyy-MM-dd", out _))
             errors.Add($"letter_date '{letterDate}' is not a valid ISO date (YYYY-MM-DD)");
 
-        // 3. Validate fields non-empty.
-        if (fieldsNode == null || fieldsNode.Count == 0)
+        if (fieldsNode is null || fieldsNode.Count == 0)
         {
-            errors.Add("fields must be a non-empty array");
+            errors.Add("fields must be a non-empty array (or configure bindings on the template)");
             return ValidationError(string.Join("; ", errors));
         }
 
-        // 4. Regroup the flat field rows into one merge-field map per letter_index.
-        // The schema is flat (one nesting level) for Gemini compatibility; the per-letter
-        // structure is reconstructed here from the letter_index grouping key.
         var grouped = new SortedDictionary<int, Dictionary<string, string>>();
         for (var i = 0; i < fieldsNode.Count; i++)
         {
             var entry = fieldsNode[i];
-            if (entry is null)
-            {
-                errors.Add($"fields[{i}] is null");
-                continue;
-            }
+            if (entry is null) { errors.Add($"fields[{i}] is null"); continue; }
 
             if (!TryReadInt(entry["letter_index"], out var letterIndex))
             {
                 errors.Add($"fields[{i}].letter_index is missing or not an integer");
                 continue;
             }
-
-            var fieldName = entry["field_name"]?.GetValue<string>();
-            if (string.IsNullOrWhiteSpace(fieldName))
-            {
-                errors.Add($"fields[{i}].field_name is missing");
-                continue;
-            }
-
+            var fieldName  = entry["field_name"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(fieldName)) { errors.Add($"fields[{i}].field_name is missing"); continue; }
             var fieldValue = entry["field_value"]?.GetValue<string>() ?? "";
 
             if (!grouped.TryGetValue(letterIndex, out var map))
@@ -188,25 +398,19 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
         if (errors.Count > 0)
             return ValidationError(string.Join("; ", errors));
 
-        // 5. Validate letter count against the per-run cap.
         if (grouped.Count == 0)
-        {
-            errors.Add("fields must describe at least one letter");
-            return ValidationError(string.Join("; ", errors));
-        }
+            return ValidationError("fields must describe at least one letter");
+
         if (grouped.Count > _options.MaxAccountsPerRun)
-            errors.Add($"letter count {grouped.Count} exceeds Letters:MaxAccountsPerRun ({_options.MaxAccountsPerRun})");
+            return ValidationError(
+                $"letter count {grouped.Count} exceeds Letters:MaxAccountsPerRun ({_options.MaxAccountsPerRun})");
 
-        if (errors.Count > 0)
-            return ValidationError(string.Join("; ", errors));
-
-        // 6. Validate each letter has every required merge field, then build the accounts.
         var accounts = new List<LetterAccount>();
         foreach (var (letterIndex, mergeFields) in grouped)
         {
-            var missingFields = templatePlaceholders.Except(mergeFields.Keys).OrderBy(k => k).ToList();
-            if (missingFields.Count > 0)
-                errors.Add($"letter {letterIndex} missing required merge fields: {string.Join(", ", missingFields)}");
+            var missing = templatePlaceholders.Except(mergeFields.Keys).OrderBy(k => k).ToList();
+            if (missing.Count > 0)
+                errors.Add($"letter {letterIndex} missing required merge fields: {string.Join(", ", missing)}");
             else
                 accounts.Add(new LetterAccount { MergeFields = mergeFields });
         }
@@ -214,12 +418,20 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
         if (errors.Count > 0)
             return ValidationError(string.Join("; ", errors));
 
-        // 7. Resolve output folder (inside engagement root via SqlGuard).
+        return await GenerateAndReturnAsync(templatePath, templateFileId, accounts, ct);
+    }
+
+    // ── Shared generation ─────────────────────────────────────────────────────────
+
+    async Task<string> GenerateAndReturnAsync(
+        string templatePath,
+        string templateFileId,
+        List<LetterAccount> accounts,
+        CancellationToken ct)
+    {
         string outputFolder;
         if (!string.IsNullOrWhiteSpace(_options.OutputFolder))
-        {
             outputFolder = _sqlGuard.CanonicalizeUnderRoot(_options.OutputFolder);
-        }
         else
         {
             var defaultFolder = Path.Combine(
@@ -228,20 +440,11 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
             outputFolder = Path.GetFullPath(defaultFolder);
         }
 
-        // 8. Generate documents.
         var progress = Progress ?? new Progress<string>();
         var result = await _generator.GenerateAllAsync(
-            templatePath!,
-            templateFileId,
-            accounts,
-            outputFolder,
-            RunId,
-            UserId,
-            ModelUsed,
-            progress,
-            ct);
+            templatePath, templateFileId, accounts, outputFolder,
+            RunId, UserId, ModelUsed, progress, ct);
 
-        // Return generation result JSON with sentinel so AgentRunner knows this is a terminal success.
         return JsonSerializer.Serialize(new
         {
             generated_count   = result.GeneratedCount,
@@ -263,31 +466,24 @@ public sealed class GenerateConfirmationLettersTool : IToolHandler
         });
     }
 
-    // Reads letter_index leniently: accepts a JSON number or a numeric string (models
-    // occasionally quote integers).
-    private static bool TryReadInt(JsonNode? node, out int value)
+    // ── Helpers ───────────────────────────────────────────────────────────────────
+
+    static bool TryReadInt(JsonNode? node, out int value)
     {
         value = 0;
         if (node is null) return false;
         try
         {
-            switch (node.GetValueKind())
+            return node.GetValueKind() switch
             {
-                case JsonValueKind.Number:
-                    value = node.GetValue<int>();
-                    return true;
-                case JsonValueKind.String:
-                    return int.TryParse(node.GetValue<string>(), out value);
-                default:
-                    return false;
-            }
+                System.Text.Json.JsonValueKind.Number => (value = node.GetValue<int>(), true).Item2,
+                System.Text.Json.JsonValueKind.String => int.TryParse(node.GetValue<string>(), out value),
+                _ => false,
+            };
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
 
-    private static string ValidationError(string message) =>
+    static string ValidationError(string message) =>
         JsonSerializer.Serialize(new { validation_errors = new[] { message } });
 }

@@ -84,3 +84,28 @@ export interface HealthResponse {
   auditChain: string;
   version: string;
 }
+
+// ── Phase 3.5: template bindings ──────────────────────────────────────────────
+
+export type BindingSource = 'unbound' | 'column' | 'const' | 'today' | 'ask';
+
+export interface TemplateBindingField {
+  name: string;
+  source: BindingSource;
+  ref?: string | null;
+  value?: string | null;
+  offsetDays?: number | null;
+  format?: string | null;
+  askPrompt?: string | null;
+}
+
+export interface DataSourceBinding {
+  fileId: string;
+  filter?: string | null;
+}
+
+export interface TemplateBindingSet {
+  schemaVersion: number;
+  fields: TemplateBindingField[];
+  dataSource?: DataSourceBinding | null;
+}

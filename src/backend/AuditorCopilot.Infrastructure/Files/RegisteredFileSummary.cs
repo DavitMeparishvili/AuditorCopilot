@@ -1,10 +1,12 @@
 using System.Text;
+using AuditorCopilot.Core.LetterGeneration;
 
 namespace AuditorCopilot.Infrastructure.Files;
 
 /// <summary>
 /// Builds the registered-file summary block injected into the agent system prompt (§4.4, §4.1 Phase 3).
-/// Template files render their placeholder list; structured files render column schemas.
+/// Template files render their binding plan (Phase 3.5) or placeholder list (legacy).
+/// Structured files render column schemas.
 /// </summary>
 public static class RegisteredFileSummary
 {
@@ -18,15 +20,37 @@ public static class RegisteredFileSummary
         foreach (var f in files)
         {
             sb.AppendLine($"- {f.FileName} [kind: {f.Kind}] path: \"{f.FilePath}\"");
-            // The id is required verbatim for tool arguments that reference a file (e.g.
-            // generate_confirmation_letters.template_file_id). Use SQL on the path, ids on the tool.
+            // The id is required verbatim for tool arguments that reference a file.
             sb.AppendLine($"  id: {f.Id}");
 
             if (string.Equals(f.Kind, "template", StringComparison.OrdinalIgnoreCase))
             {
-                // Render placeholder names for the model, sorted for readability.
-                var names = f.SchemaColumns.Select(c => c.Name).OrderBy(n => n);
-                sb.AppendLine($"  Required merge fields: {string.Join(", ", names)}");
+                var bindings = f.Bindings;
+                if (bindings is not null && bindings.HasAnyBound)
+                {
+                    // Phase 3.5: show binding plan so the agent knows fields are resolver-driven.
+                    sb.AppendLine($"  Fields (binding-driven): {bindings.ToPromptSummary()}");
+
+                    var unboundNames = bindings.Fields
+                        .Where(b => b.Source == BindingSource.Unbound)
+                        .Select(b => b.Name)
+                        .OrderBy(n => n)
+                        .ToList();
+                    if (unboundNames.Count > 0)
+                        sb.AppendLine($"  ⚠ UNBOUND fields (must bind before generating): {string.Join(", ", unboundNames)}");
+
+                    if (bindings.DataSource is not null)
+                        sb.AppendLine($"  Data source: file id {bindings.DataSource.FileId}" +
+                            (bindings.DataSource.Filter is not null ? $" (filter: {bindings.DataSource.Filter})" : ""));
+                }
+                else
+                {
+                    // Legacy / all-Unbound: show placeholder names and prompt auditor to bind.
+                    var names = f.SchemaColumns.Select(c => c.Name).OrderBy(n => n);
+                    sb.AppendLine($"  Required merge fields: {string.Join(", ", names)}");
+                    if (bindings is not null && f.SchemaColumns.Count > 0)
+                        sb.AppendLine("  ⚠ No bindings configured — open Template Parameters panel to bind fields before generating.");
+                }
             }
             else
             {

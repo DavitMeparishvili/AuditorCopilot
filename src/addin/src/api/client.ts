@@ -1,4 +1,4 @@
-import type { Bootstrap, FileKind, HealthResponse, SourceFile, TieOutResult } from '../types';
+import type { Bootstrap, FileKind, HealthResponse, SourceFile, TemplateBindingSet, TieOutResult } from '../types';
 
 let _bootstrap: Bootstrap | null = null;
 
@@ -165,6 +165,74 @@ export async function registerFile(filePath: string, kind: FileKind): Promise<So
 export async function removeFile(id: string): Promise<void> {
   const res = await apiFetch(`/api/files/${id}`, { method: 'DELETE' });
   if (!res.ok && res.status !== 404) throw await readError(res, 'Remove file failed');
+}
+
+// ── Phase 3.5: template bindings ──────────────────────────────────────────────
+
+interface RawBindingField {
+  name: string;
+  source: string;
+  ref?: string | null;
+  value?: string | null;
+  offsetDays?: number | null;
+  format?: string | null;
+  askPrompt?: string | null;
+}
+
+interface RawBindings {
+  schema_version: number;
+  fields: RawBindingField[];
+  data_source?: { file_id: string; filter?: string | null } | null;
+}
+
+function mapBindings(r: RawBindings): TemplateBindingSet {
+  return {
+    schemaVersion: r.schema_version,
+    fields: (r.fields ?? []).map((f) => ({
+      name: f.name,
+      source: f.source as TemplateBindingSet['fields'][number]['source'],
+      ref: f.ref ?? null,
+      value: f.value ?? null,
+      offsetDays: f.offsetDays ?? null,
+      format: f.format ?? null,
+      askPrompt: f.askPrompt ?? null,
+    })),
+    dataSource: r.data_source
+      ? { fileId: r.data_source.file_id, filter: r.data_source.filter ?? null }
+      : null,
+  };
+}
+
+export async function getBindings(fileId: string): Promise<TemplateBindingSet> {
+  const res = await apiFetch(`/api/files/${fileId}/bindings`);
+  if (!res.ok) throw await readError(res, 'Get bindings failed');
+  return mapBindings((await res.json()) as RawBindings);
+}
+
+export async function putBindings(
+  fileId: string,
+  bindings: TemplateBindingSet
+): Promise<TemplateBindingSet> {
+  const body = {
+    fields: bindings.fields.map((f) => ({
+      name: f.name,
+      source: f.source,
+      ref: f.ref ?? null,
+      value: f.value ?? null,
+      offsetDays: f.offsetDays ?? null,
+      format: f.format ?? null,
+      askPrompt: f.askPrompt ?? null,
+    })),
+    dataSource: bindings.dataSource
+      ? { fileId: bindings.dataSource.fileId, filter: bindings.dataSource.filter ?? null }
+      : null,
+  };
+  const res = await apiFetch(`/api/files/${fileId}/bindings`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await readError(res, 'Put bindings failed');
+  return mapBindings((await res.json()) as RawBindings);
 }
 
 export async function postTieOut(payload: {

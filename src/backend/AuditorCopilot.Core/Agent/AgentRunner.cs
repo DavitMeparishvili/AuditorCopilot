@@ -23,6 +23,8 @@ public sealed class AgentRunner(
     static readonly string Phase2PromptTemplate = LoadPrompt("agent-system-v2.md", FallbackSystemPrompt);
     // Phase 3 prompt extends Phase 2 with letter-generation instructions.
     static readonly string Phase3PromptTemplate = LoadPrompt("agent-system-v3.md", Phase2PromptTemplate);
+    // Phase 4 (3.5) prompt: binding-driven — agent no longer maps columns to placeholders.
+    static readonly string Phase4PromptTemplate = LoadPrompt("agent-system-v4.md", Phase3PromptTemplate);
 
     readonly AgentOptions _options = options.Value;
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
@@ -93,10 +95,18 @@ public sealed class AgentRunner(
         string systemPromptText, systemPromptHash;
         if (registeredFilesSummary is not null)
         {
-            // Phase 3: use v3 prompt when the generate_confirmation_letters tool is registered.
-            var template = effectiveTools.ContainsKey("generate_confirmation_letters")
-                ? Phase3PromptTemplate
-                : Phase2PromptTemplate;
+            // Phase 3.5: use v4 prompt when bindings are active (summary contains "binding-driven").
+            // Phase 3: v3 prompt when generate_confirmation_letters tool is registered (no bindings).
+            // Phase 2: v2 prompt for reconciliation-only runs.
+            string template;
+            if (effectiveTools.ContainsKey("generate_confirmation_letters") &&
+                registeredFilesSummary.Contains("binding-driven", StringComparison.Ordinal))
+                template = Phase4PromptTemplate;
+            else if (effectiveTools.ContainsKey("generate_confirmation_letters"))
+                template = Phase3PromptTemplate;
+            else
+                template = Phase2PromptTemplate;
+
             systemPromptText = template
                 .Replace("{{registeredFilesSummary}}", registeredFilesSummary)
                 .Replace("{{materialityThreshold}}", materialityThreshold ?? "unconfigured")
