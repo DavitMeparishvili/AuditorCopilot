@@ -34,7 +34,8 @@ Thumbs.db
 # VS / Rider / Claude Code
 .vs/
 .idea/
-.claude/
+.claude/*
+!.claude/skills/
 *.user
 *.suo
 *.userosscache
