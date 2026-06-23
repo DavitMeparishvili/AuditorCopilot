@@ -5,6 +5,7 @@ public enum RunStatus
     Running,
     ProposalsReady,
     DocumentsGenerated,
+    AnswerReady,            // Phase 4 (D57): answer_question validated → terminal cited answer
     CompletedWithMessage,
     HaltedStepLimit,
     HaltedLoopDetected,
@@ -44,4 +45,5 @@ public sealed record RunResult(
     TokenUsage TotalUsage,
     IReadOnlyList<ToolCallTrace> Trace,
     string SystemPromptHash,
-    Core.LetterGeneration.DocumentGenerationResult? GeneratedDocuments = null);
+    Core.LetterGeneration.DocumentGenerationResult? GeneratedDocuments = null,
+    Core.Rag.AnswerResult? Answer = null);  // Phase 4 (D57): set when Status == AnswerReady

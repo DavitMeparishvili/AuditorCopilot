@@ -29,6 +29,16 @@ public sealed record SourceFileRecord(
     /// Back-compat: legacy templates (flat schema_json) have all-Unbound bindings.
     /// </summary>
     public TemplateBindingSet? Bindings { get; init; }
+
+    /// <summary>Phase 4 (§4.1): "engagement" | "global". Non-document kinds are always engagement.</summary>
+    public string Tier { get; init; } = "engagement";
+
+    /// <summary>Phase 4: false for an image-only/scanned PDF (registered but not indexable).</summary>
+    public bool HasTextLayer { get; init; } = true;
+
+    /// <summary>Phase 4 (§4.1): derived index status for document files
+    /// (unindexed | queued | parsing | embedding | ready | failed | not_indexable). Null otherwise.</summary>
+    public string? IndexStatus { get; init; }
 }
 
 /// <summary>
@@ -39,7 +49,8 @@ public sealed record SourceFileRecord(
 /// </summary>
 public sealed class SourceFileRegistry : IDisposable
 {
-    static readonly string[] ValidKinds = ["ledger", "bank", "invoice", "template", "other"];
+    static readonly string[] ValidKinds = ["ledger", "bank", "invoice", "template", "document", "other"];
+    static readonly string[] ValidTiers = ["engagement", "global"];
 
     readonly SqliteConnection _conn;
     readonly SqlGuard _guard;
@@ -50,32 +61,68 @@ public sealed class SourceFileRegistry : IDisposable
     readonly ILogger<SourceFileRegistry> _logger;
     readonly object _lock = new();
 
+    // Phase 4 (§4.1): optional so existing (non-RAG) construction is unchanged. Document registration
+    // requires the extractor + job store; global-tier registration requires the RAG options.
+    readonly Core.Rag.IPdfExtractor? _pdfExtractor;
+    readonly Rag.EmbeddingJobStore? _jobStore;
+    readonly Core.Rag.RagOptions? _ragOptions;
+
     public SourceFileRegistry(
         IOptions<AuditOptions> auditOptions,
         SqlGuard guard,
         SchemaInspector inspector,
         IOptions<FilesOptions> filesOptions,
         AuditStore auditStore,
-        ILogger<SourceFileRegistry> logger)
+        ILogger<SourceFileRegistry> logger,
+        Core.Rag.IPdfExtractor? pdfExtractor = null,
+        Rag.EmbeddingJobStore? jobStore = null,
+        IOptions<Core.Rag.RagOptions>? ragOptions = null)
     {
         _guard = guard;
         _inspector = inspector;
         _options = filesOptions.Value;
         _auditStore = auditStore;
         _logger = logger;
-        _conn = new SqliteConnection(AuditDbPath.ConnectionString(auditOptions.Value.DbPath));
-        _conn.Open();
+        _pdfExtractor = pdfExtractor;
+        _jobStore = jobStore;
+        _ragOptions = ragOptions?.Value;
+        _conn = AuditDbPath.OpenConnection(auditOptions.Value.DbPath);
     }
 
-    public SourceFileRecord Register(string filePath, string kind)
+    public SourceFileRecord Register(string filePath, string kind) => Register(filePath, kind, "engagement");
+
+    public SourceFileRecord Register(string filePath, string kind, string tier)
     {
         kind = string.IsNullOrWhiteSpace(kind) ? "other" : kind.Trim().ToLowerInvariant();
         if (!ValidKinds.Contains(kind))
             throw new ArgumentException($"Invalid kind '{kind}'. Expected one of: {string.Join(", ", ValidKinds)}");
 
-        var canonical = _guard.CanonicalizeUnderRoot(filePath);
+        // Tiering applies only to documents (§4.1); everything else is engagement.
+        tier = string.IsNullOrWhiteSpace(tier) ? "engagement" : tier.Trim().ToLowerInvariant();
+        if (!string.Equals(kind, "document", StringComparison.Ordinal)) tier = "engagement";
+        if (!ValidTiers.Contains(tier))
+            throw new ArgumentException($"Invalid tier '{tier}'. Expected one of: {string.Join(", ", ValidTiers)}");
+
+        // Documents canonicalize under the tier's root (engagement root, or Rag:GlobalLibraryRoot, D54).
+        string canonical;
+        if (string.Equals(tier, "global", StringComparison.Ordinal))
+        {
+            var globalRoot = _ragOptions?.GlobalLibraryRoot;
+            if (string.IsNullOrWhiteSpace(globalRoot))
+                throw new ArgumentException("Global-tier registration requires Rag:GlobalLibraryRoot to be configured.");
+            canonical = CanonicalizeUnder(globalRoot, filePath);
+        }
+        else
+        {
+            canonical = _guard.CanonicalizeUnderRoot(filePath);
+        }
+
         if (!File.Exists(canonical))
             throw new FileNotFoundException("File not found.", canonical);
+
+        // ── Document branch (§4.1): probe metadata via IPdfExtractor, no DuckDB schema. ──
+        if (string.Equals(kind, "document", StringComparison.Ordinal))
+            return RegisterDocument(canonical, tier);
 
         var hash = FileHasher.HashFile(canonical);
         IReadOnlyList<SchemaColumn> columns;
@@ -174,12 +221,121 @@ public sealed class SourceFileRegistry : IDisposable
         }
     }
 
+    /// <summary>
+    /// Registers a <c>kind=document</c> file (§4.1): probes PDF metadata, stores it in
+    /// <c>schema_json</c> (no DuckDB schema), and enqueues a local indexing job when the PDF has an
+    /// extractable text layer. An image-only/scanned PDF registers successfully but is marked not
+    /// indexable — never a silent empty index (§1.3).
+    /// </summary>
+    SourceFileRecord RegisterDocument(string canonical, string tier)
+    {
+        // _pdfExtractor and _jobStore are always registered in DI (cheap, no model), so null
+        // checks don't guard against a missing model. Check Enabled instead.
+        if (_ragOptions?.Enabled != true)
+            throw new InvalidOperationException("Document registration requires RAG to be configured (Rag:EmbeddingModelPath).");
+
+        var root = string.Equals(tier, "global", StringComparison.Ordinal)
+            ? Path.GetFullPath(_ragOptions!.GlobalLibraryRoot!) : _guard.Root;
+        var hash = FileHasher.HashFile(canonical);
+        var probe = _pdfExtractor.Probe(canonical);
+        if (!string.Equals(probe.Language, "en", StringComparison.OrdinalIgnoreCase))
+            _logger.LogWarning("Document {Path} language detected as '{Lang}'; the embedder is English-only (§1.3).",
+                canonical, probe.Language);
+
+        var schemaJson = JsonSerializer.Serialize(new
+        {
+            pageCount = probe.PageCount,
+            language = probe.Language,
+            hasTextLayer = probe.HasTextLayer,
+        });
+        var name = Path.GetFileName(canonical);
+        var now = DateTime.UtcNow.ToString("o");
+        string id, indexStatus;
+
+        lock (_lock)
+        {
+            var existingId = FindIdByPath(canonical);
+            if (existingId is null)
+            {
+                EnforceCapacity();
+                id = Guid.NewGuid().ToString();
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = """
+                    INSERT INTO source_files
+                      (id, engagement_root, file_path, file_name, file_hash, schema_json, kind, tier, row_count, added_at, last_seen)
+                    VALUES (@id, @root, @path, @name, @hash, @schema, 'document', @tier, NULL, @added, @seen)
+                    """;
+                Bind(cmd, "@id", id); Bind(cmd, "@root", root); Bind(cmd, "@path", canonical);
+                Bind(cmd, "@name", name); Bind(cmd, "@hash", hash); Bind(cmd, "@schema", schemaJson);
+                Bind(cmd, "@tier", tier); Bind(cmd, "@added", now); Bind(cmd, "@seen", now);
+                cmd.ExecuteNonQuery();
+            }
+            else
+            {
+                id = existingId;
+                using var cmd = _conn.CreateCommand();
+                cmd.CommandText = """
+                    UPDATE source_files
+                       SET file_hash=@hash, schema_json=@schema, kind='document', tier=@tier, row_count=NULL, last_seen=@seen
+                     WHERE id=@id
+                    """;
+                Bind(cmd, "@hash", hash); Bind(cmd, "@schema", schemaJson); Bind(cmd, "@tier", tier);
+                Bind(cmd, "@seen", now); Bind(cmd, "@id", id);
+                cmd.ExecuteNonQuery();
+            }
+
+            if (probe.HasTextLayer)
+            {
+                _jobStore.Enqueue(id, tier);
+                indexStatus = "queued";
+            }
+            else
+            {
+                indexStatus = "not_indexable";
+                _logger.LogInformation("Document {Path} has no text layer (scanned/image PDF); not indexable.", canonical);
+            }
+        }
+
+        var added = GetAddedAt(id) ?? now;
+        return new SourceFileRecord(id, root, canonical, name, hash, [], "document", null, added, now, false)
+        {
+            Tier = tier,
+            HasTextLayer = probe.HasTextLayer,
+            IndexStatus = indexStatus,
+        };
+    }
+
+    static string CanonicalizeUnder(string root, string rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath)) throw new UnauthorizedAccessException("Empty path");
+        if (rawPath.Contains("://", StringComparison.Ordinal))
+            throw new UnauthorizedAccessException($"Remote/URI paths are not allowed: {rawPath}");
+        var fullRoot = Path.GetFullPath(root);
+        var full = Path.IsPathRooted(rawPath) ? Path.GetFullPath(rawPath) : Path.GetFullPath(Path.Combine(fullRoot, rawPath));
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (!full.StartsWith(fullRoot, comparison))
+            throw new UnauthorizedAccessException($"Path '{rawPath}' is outside the global library root");
+        return full;
+    }
+
+    static bool ReadHasTextLayer(string schemaJson)
+    {
+        try
+        {
+            var el = JsonDocument.Parse(schemaJson).RootElement;
+            return !el.TryGetProperty("hasTextLayer", out var h) || h.ValueKind != JsonValueKind.False;
+        }
+        catch { return true; }
+    }
+
     /// <summary>Lists registered files with a live staleness check (re-hash; never written back).</summary>
     public IReadOnlyList<SourceFileRecord> List()
     {
         lock (_lock)
         {
             var result = new List<SourceFileRecord>();
+            // Latest queue status per document (§4.1 index_status join). Empty when RAG is not wired.
+            var latestStatus = _jobStore?.LatestStatusByFile() ?? new Dictionary<string, string>();
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = "SELECT * FROM source_files ORDER BY added_at";
             using var r = cmd.ExecuteReader();
@@ -219,14 +375,32 @@ public sealed class SourceFileRegistry : IDisposable
                         columns = bindings.Fields.Select(f => new SchemaColumn(f.Name, "placeholder")).ToList();
                     }
                 }
+                else if (string.Equals(kind, "document", StringComparison.OrdinalIgnoreCase))
+                {
+                    columns = [];   // documents carry no DuckDB schema (§4.1)
+                }
                 else
                 {
                     columns = JsonSerializer.Deserialize<List<SchemaColumn>>(schemaJson) ?? [];
                 }
 
+                var id = r.GetString(r.GetOrdinal("id"));
+                var tierOrd = r.GetOrdinal("tier");
+                var tier = r.IsDBNull(tierOrd) ? "engagement" : r.GetString(tierOrd);
+
+                // Derived index status for documents (§4.1).
+                bool hasTextLayer = true;
+                string? indexStatus = null;
+                if (string.Equals(kind, "document", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasTextLayer = ReadHasTextLayer(schemaJson);
+                    indexStatus = !hasTextLayer ? "not_indexable"
+                        : latestStatus.TryGetValue(id, out var s) ? s : "unindexed";
+                }
+
                 var rcOrd = r.GetOrdinal("row_count");
                 result.Add(new SourceFileRecord(
-                    r.GetString(r.GetOrdinal("id")),
+                    id,
                     r.GetString(r.GetOrdinal("engagement_root")),
                     path,
                     r.GetString(r.GetOrdinal("file_name")),
@@ -237,7 +411,7 @@ public sealed class SourceFileRegistry : IDisposable
                     r.GetString(r.GetOrdinal("added_at")),
                     r.GetString(r.GetOrdinal("last_seen")),
                     stale)
-                { Bindings = bindings });
+                { Bindings = bindings, Tier = tier, HasTextLayer = hasTextLayer, IndexStatus = indexStatus });
             }
             return result;
         }

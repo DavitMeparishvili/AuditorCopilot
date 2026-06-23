@@ -28,6 +28,9 @@ deploy/*.zip
 .DS_Store
 Thumbs.db
 
+# Office temporary lock files
+~$*
+
 # VS / Rider / Claude Code
 .vs/
 .idea/

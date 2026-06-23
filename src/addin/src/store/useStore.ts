@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { CardStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
+import type { Answer, CardStatus, IndexStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
 
 export interface StatusMessage {
   id: string;
@@ -22,6 +22,8 @@ interface AppState {
   sourceFiles: SourceFile[];
   tieOut: TieOutResult | null;
   bulkProgress: { done: number; total: number } | null;
+  // Phase 4
+  answer: Answer | null;
 
   setBackendReachable: (v: boolean) => void;
   setLlmOnline: (v: boolean) => void;
@@ -38,6 +40,9 @@ interface AppState {
   removeSourceFile: (id: string) => void;
   setTieOut: (result: TieOutResult | null) => void;
   setBulkProgress: (p: { done: number; total: number } | null) => void;
+  // Phase 4
+  setAnswer: (answer: Answer | null) => void;
+  setIndexStatus: (fileId: string, status: IndexStatus) => void;
   resetRun: () => void;
 }
 
@@ -57,6 +62,7 @@ export const useStore = create<AppState>((set) => ({
   sourceFiles: [],
   tieOut: null,
   bulkProgress: null,
+  answer: null,
 
   setBackendReachable: (v) => set({ backendReachable: v }),
   setLlmOnline: (v) => set({ llmOnline: v }),
@@ -74,11 +80,21 @@ export const useStore = create<AppState>((set) => ({
   setSourceFiles: (files) => set({ sourceFiles: files }),
   upsertSourceFile: (file) =>
     set((s) => {
+      const existing = s.sourceFiles.find((f) => f.id === file.id || f.filePath === file.filePath);
+      // Preserve any live indexStatus already advanced by setIndexStatus — the HTTP/SignalR
+      // registration response always carries "queued" and can arrive after the background
+      // indexer has already emitted "parsing/embedding/ready" via a separate SignalR message.
+      const toInsert = existing != null ? { ...file, indexStatus: existing.indexStatus } : file;
       const others = s.sourceFiles.filter((f) => f.id !== file.id && f.filePath !== file.filePath);
-      return { sourceFiles: [...others, file] };
+      return { sourceFiles: [...others, toInsert] };
     }),
   removeSourceFile: (id) => set((s) => ({ sourceFiles: s.sourceFiles.filter((f) => f.id !== id) })),
   setTieOut: (result) => set({ tieOut: result }),
   setBulkProgress: (p) => set({ bulkProgress: p }),
-  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null, tieOut: null, bulkProgress: null }),
+  setAnswer: (answer) => set({ answer }),
+  setIndexStatus: (fileId, status) =>
+    set((s) => ({
+      sourceFiles: s.sourceFiles.map((f) => (f.id === fileId ? { ...f, indexStatus: status } : f)),
+    })),
+  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null, tieOut: null, bulkProgress: null, answer: null }),
 }));

@@ -47,7 +47,12 @@ export interface TokenUsage {
 
 export type CardStatus = 'pending' | 'approved' | 'rejected' | 'stale' | 'busy';
 
-export type FileKind = 'ledger' | 'bank' | 'invoice' | 'template' | 'other';
+export type FileKind = 'ledger' | 'bank' | 'invoice' | 'template' | 'document' | 'other';
+
+// Phase 4 (§4.1)
+export type Tier = 'engagement' | 'global';
+export type IndexStatus =
+  | 'unindexed' | 'queued' | 'parsing' | 'embedding' | 'ready' | 'failed' | 'not_indexable';
 
 export interface SchemaColumn {
   name: string;
@@ -64,6 +69,28 @@ export interface SourceFile {
   rowCount?: number | null;
   schemaColumns: SchemaColumn[];
   addedAt?: string;
+  // Phase 4 (§4.1): documents only
+  tier?: Tier;
+  indexStatus?: IndexStatus | null;
+  hasTextLayer?: boolean;
+}
+
+// Phase 4 (§4.5/§4.9.1): a cited answer rendered by AnswerCard.
+export interface AnswerCitation {
+  chunkId: string;
+  file: string;
+  page: number;
+  tier: Tier;
+  heading?: string | null;
+  snippet: string;
+  suspicious: boolean;
+}
+
+export interface Answer {
+  runId: string;
+  answerText: string;
+  anySuspicious: boolean;
+  citations: AnswerCitation[];
 }
 
 export interface TieOutResult {

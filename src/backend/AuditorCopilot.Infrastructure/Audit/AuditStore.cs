@@ -16,10 +16,7 @@ public sealed class AuditStore : IDisposable
     public AuditStore(IOptions<AuditOptions> options, ILogger<AuditStore> logger)
     {
         _logger = logger;
-        var path = Environment.ExpandEnvironmentVariables(options.Value.DbPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        _conn = new SqliteConnection($"Data Source={path};Pooling=False");
-        _conn.Open();
+        _conn = AuditDbPath.OpenConnection(options.Value.DbPath);
         Initialize();
     }
 

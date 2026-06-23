@@ -5,6 +5,7 @@ using AuditorCopilot.Core.Reconciliation;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Files;
+using AuditorCopilot.Infrastructure.Rag;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -16,6 +17,7 @@ public sealed class Phase2ControllerTests : IDisposable
     readonly string _root;
     readonly AuditStore _audit;
     readonly SourceFileRegistry _registry;
+    readonly EmbeddingJobStore _jobStore;
 
     public Phase2ControllerTests()
     {
@@ -32,6 +34,7 @@ public sealed class Phase2ControllerTests : IDisposable
         var inspector = new SchemaInspector(factory, guard);
         _registry = new SourceFileRegistry(auditOpts, guard, inspector,
             Options.Create(new FilesOptions()), _audit, NullLogger<SourceFileRegistry>.Instance);
+        _jobStore = new EmbeddingJobStore(auditOpts);
     }
 
     string WriteCsv(string name, string content)
@@ -42,7 +45,7 @@ public sealed class Phase2ControllerTests : IDisposable
     }
 
     FilesController Files(FakeHubContext hub) =>
-        new(_registry, hub, NullLogger<FilesController>.Instance);
+        new(_registry, _jobStore, hub, NullLogger<FilesController>.Instance);
 
     // ── FilesController ──
 
@@ -161,6 +164,7 @@ public sealed class Phase2ControllerTests : IDisposable
     public void Dispose()
     {
         _registry.Dispose();
+        _jobStore.Dispose();
         _audit.Dispose();
         try { Directory.Delete(_root, true); } catch { /* ignore */ }
     }

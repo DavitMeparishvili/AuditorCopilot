@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AuditorCopilot.Core.Matching;
 using AuditorCopilot.Core.Models;
 using Microsoft.Extensions.Logging;
@@ -40,11 +41,13 @@ public sealed class ProposalValidator(
             return (proposals, errors);
         }
 
-        // Collect SQL that was actually executed in this run
+        // Collect SQL that was actually executed in this run.
+        // Normalized (collapsed whitespace) so minor re-indentation by the LLM doesn't break citation.
         var executedSql = new HashSet<string>(
             runTrace.Select(t => t.ArgumentsJson)
-                .SelectMany(j => ExtractSqlFromArgs(j)),
-            StringComparer.Ordinal);
+                .SelectMany(j => ExtractSqlFromArgs(j))
+                .Select(NormalizeSql),
+            StringComparer.OrdinalIgnoreCase);
 
         foreach (var el in proposalsEl.EnumerateArray())
         {
@@ -89,7 +92,7 @@ public sealed class ProposalValidator(
         }
         else
         {
-            var sql = sqlEl.GetString()!;
+            var sql = NormalizeSql(sqlEl.GetString()!);
             if (!executedSql.Contains(sql))
                 errs.Add(new(id, "CITATION_SQL_NOT_IN_TRACE", "sql was not executed in this run"));
         }
@@ -146,4 +149,11 @@ public sealed class ProposalValidator(
         catch { /* ignore */ }
         if (sql != null) yield return sql;
     }
+
+    // Collapse any sequence of whitespace (newlines, tabs, multiple spaces) to a single space
+    // so that LLM re-indentation or reformatting of the SQL doesn't break citation matching.
+    static readonly Regex WhitespaceRun = new(@"\s+", RegexOptions.Compiled);
+
+    static string NormalizeSql(string sql) =>
+        WhitespaceRun.Replace(sql.Trim(), " ");
 }

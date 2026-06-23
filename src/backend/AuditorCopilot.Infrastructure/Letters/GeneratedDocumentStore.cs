@@ -18,8 +18,7 @@ public sealed class GeneratedDocumentStore : IDisposable
     public GeneratedDocumentStore(IOptions<AuditOptions> auditOptions, AuditStore auditStore)
     {
         _auditStore = auditStore;
-        _conn = new SqliteConnection(AuditDbPath.ConnectionString(auditOptions.Value.DbPath));
-        _conn.Open();
+        _conn = AuditDbPath.OpenConnection(auditOptions.Value.DbPath);
     }
 
     /// <summary>

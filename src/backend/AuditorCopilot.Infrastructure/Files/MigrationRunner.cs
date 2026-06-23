@@ -55,6 +55,27 @@ public sealed class MigrationRunner(IOptions<AuditOptions> options, ILogger<Migr
               BEFORE DELETE ON generated_documents BEGIN
                 SELECT RAISE(ABORT, 'generated_documents is append-only'); END;
             """),
+        // Phase 4 (D55, §4.8): the indexing QUEUE only. tier on source_files (documents are tiered);
+        // embedding_jobs is a mutable operational queue (no append-only trigger) holding no document
+        // text — chunks live in the engagement-scoped index DB (D54), not here.
+        (3, """
+            ALTER TABLE source_files ADD COLUMN tier TEXT NOT NULL DEFAULT 'engagement';
+
+            CREATE TABLE IF NOT EXISTS embedding_jobs (
+              id          TEXT PRIMARY KEY,
+              file_id     TEXT NOT NULL,
+              tier        TEXT NOT NULL,
+              status      TEXT NOT NULL,            -- queued|parsing|embedding|ready|failed
+              error       TEXT,
+              enqueued_at TEXT NOT NULL,
+              started_at  TEXT,
+              finished_at TEXT,
+              chunk_count INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS ix_embedding_jobs_file   ON embedding_jobs(file_id);
+            CREATE INDEX IF NOT EXISTS ix_embedding_jobs_status ON embedding_jobs(status);
+            """),
     ];
 
     public void Apply()

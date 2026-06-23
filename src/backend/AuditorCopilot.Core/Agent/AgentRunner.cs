@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AuditorCopilot.Core.Models;
+using AuditorCopilot.Core.Rag;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -25,6 +26,10 @@ public sealed class AgentRunner(
     static readonly string Phase3PromptTemplate = LoadPrompt("agent-system-v3.md", Phase2PromptTemplate);
     // Phase 4 (3.5) prompt: binding-driven — agent no longer maps columns to placeholders.
     static readonly string Phase4PromptTemplate = LoadPrompt("agent-system-v4.md", Phase3PromptTemplate);
+    // Phase 4 (RAG) prompt v5 (D58): extends the latest letters prompt with the RAG tool guidance,
+    // untrusted-content rule, two-tier/conflict rule, and mixed-query guidance. Used whenever the RAG
+    // tools are registered.
+    static readonly string RagPromptTemplate = LoadPrompt("agent-system-v5.md", Phase4PromptTemplate);
 
     readonly AgentOptions _options = options.Value;
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
@@ -89,6 +94,10 @@ public sealed class AgentRunner(
             ? perRunTools.ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase)
             : _tools;
 
+        // Phase 4: when search_documents is registered, the RAG path is active — select prompt v5 and
+        // expose the terminal answer_question tool (D57/D58).
+        var ragActive = effectiveTools.ContainsKey("search_documents");
+
         // Phase 2: when a registered-file summary is supplied, use the v2 prompt with the summary
         // substituted in, and hash the substituted text — so the prompt hash changes when the
         // registered files change (T-241 determinism check). Phase 1 uses the static prompt.
@@ -99,7 +108,9 @@ public sealed class AgentRunner(
             // Phase 3: v3 prompt when generate_confirmation_letters tool is registered (no bindings).
             // Phase 2: v2 prompt for reconciliation-only runs.
             string template;
-            if (effectiveTools.ContainsKey("generate_confirmation_letters") &&
+            if (ragActive)
+                template = RagPromptTemplate;
+            else if (effectiveTools.ContainsKey("generate_confirmation_letters") &&
                 registeredFilesSummary.Contains("binding-driven", StringComparison.Ordinal))
                 template = Phase4PromptTemplate;
             else if (effectiveTools.ContainsKey("generate_confirmation_letters"))
@@ -137,6 +148,11 @@ public sealed class AgentRunner(
         var consecutiveToolFailures = 0;
         var repromptCount = 0;
 
+        // answer_question (terminal, D57) is exposed only on the RAG path; it is intercepted below
+        // like emit_proposals, never dispatched as a normal tool.
+        var toolDefs = effectiveTools.Values.Select(t => t.Definition).Append(EmitProposalsDefinition).ToList();
+        if (ragActive) toolDefs.Add(AnswerQuestionTool.Definition);
+
         for (var iteration = 0; iteration < _options.MaxIterations; iteration++)
         {
             ct.ThrowIfCancellationRequested();
@@ -145,8 +161,7 @@ public sealed class AgentRunner(
             try
             {
                 turn = await gateway.CompleteAsync(
-                    new LlmRequest(systemPromptText, messages,
-                        effectiveTools.Values.Select(t => t.Definition).Append(EmitProposalsDefinition).ToList(), modelId), ct);
+                    new LlmRequest(systemPromptText, messages, toolDefs, modelId), ct);
             }
             catch (LlmUnreachableException ex)
             {
@@ -207,6 +222,36 @@ public sealed class AgentRunner(
 
                     return new RunResult(runId, RunStatus.ProposalsReady, proposals, null,
                         totalUsage, trace, systemPromptHash);
+                }
+
+                // Phase 4: answer_question is a terminal tool (D57). Validate citations against the
+                // run trace (citation-or-refuse, §8.2 M3 / §8.3 L2); success ends the run with a cited
+                // answer, validation failure re-prompts (R4). The refusal path is a plain-text turn
+                // (zero tool calls), already handled above as CompletedWithMessage.
+                if (ragActive && call.ToolName.Equals(AnswerQuestionTool.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    var outcome = AnswerQuestionTool.Validate(call.ArgumentsJson, trace);
+                    if (outcome.Errors.Count > 0)
+                    {
+                        if (repromptCount >= _options.RepromptCap)
+                        {
+                            return new RunResult(runId, RunStatus.HaltedMalformedOutput, null,
+                                "answer_question validation failed after max re-prompts: " +
+                                string.Join("; ", outcome.Errors), totalUsage, trace, systemPromptHash);
+                        }
+                        repromptCount++;
+                        messages.Add(new("assistant", JsonSerializer.Serialize(turn.ToolCalls)));
+                        messages.Add(new("user",
+                            "answer_question had validation errors. Fix and retry, or reply in plain text " +
+                            "if you cannot cite a retrieved passage:\n" + string.Join("\n", outcome.Errors)));
+                        if (onStatus != null)
+                            await onStatus($"step_{iteration}",
+                                $"Answer validation failed, re-prompting ({repromptCount}/{_options.RepromptCap})...", ct);
+                        goto continueLoop;
+                    }
+
+                    return new RunResult(runId, RunStatus.AnswerReady, null, null,
+                        totalUsage, trace, systemPromptHash, null, outcome.Result);
                 }
 
                 // Phase 3: generate_confirmation_letters is a terminal tool (D37).
@@ -379,6 +424,7 @@ public sealed class AgentRunner(
         {
             sb.AppendLine();
             sb.AppendLine("**Available engagement files** (read via `read_csv_auto('<filename>')`; use these exact column names — do not invent columns):");
+            sb.AppendLine("  **Important:** CSV files do NOT have a `_row_num` column. If you need a row number from a CSV file, generate one with `ROW_NUMBER() OVER () AS _row_num` in a CTE.");
             foreach (var f in availableFiles)
                 sb.AppendLine($"  - `{f.FileName}` — columns: {string.Join(", ", f.Columns)}");
         }

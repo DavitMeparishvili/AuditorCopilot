@@ -1,0 +1,23 @@
+[
+  {
+    "question": "clause 4.2",
+    "expected_source": {
+      "file": "lease.pdf",
+      "clause": "4.2"
+    }
+  },
+  {
+    "question": "$12,000 penalty",
+    "expected_source": {
+      "file": "lease.pdf",
+      "clause": "4.2"
+    }
+  },
+  {
+    "question": "Lessee",
+    "expected_source": {
+      "file": "lease.pdf",
+      "clause": "4.2"
+    }
+  }
+]

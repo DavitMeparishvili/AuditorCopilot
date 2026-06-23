@@ -24,4 +24,8 @@ public static class SessionHubEvents
 
     // Phase 3 (§4.6)
     public const string DocumentsGenerated = "documentsGenerated";
+
+    // Phase 4 (§4.9)
+    public const string IndexingStatus = "indexingStatus";
+    public const string AnswerReady = "answerReady";
 }

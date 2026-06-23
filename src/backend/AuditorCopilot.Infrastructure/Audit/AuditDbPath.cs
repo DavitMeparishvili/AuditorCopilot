@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace AuditorCopilot.Infrastructure.Audit;
 
 /// <summary>
@@ -16,4 +18,19 @@ public static class AuditDbPath
 
     public static string ConnectionString(string configuredPath) =>
         $"Data Source={Resolve(configuredPath)};Pooling=False";
+
+    /// <summary>
+    /// Opens a connection to the shared audit DB and configures WAL mode + busy_timeout so that
+    /// multiple persistent connections to the same file (AuditStore, EmbeddingJobStore, etc.)
+    /// can coexist without immediately throwing SQLITE_BUSY on concurrent writes.
+    /// </summary>
+    public static SqliteConnection OpenConnection(string configuredPath)
+    {
+        var conn = new SqliteConnection(ConnectionString(configuredPath));
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+        cmd.ExecuteNonQuery();
+        return conn;
+    }
 }

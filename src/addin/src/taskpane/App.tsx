@@ -5,6 +5,7 @@ import { useStore } from '../store/useStore';
 import { StatusBar } from './StatusBar';
 import { ChatPanel } from './ChatPanel';
 import { ProposalList } from './ProposalList';
+import { AnswerCard } from './AnswerCard';
 import { ErrorBanner } from './ErrorBanner';
 import { SourceDocumentList } from './SourceDocumentList';
 import { TieOutCard } from './TieOutCard';
@@ -40,6 +41,8 @@ export default function App() {
     upsertSourceFile,
     removeSourceFile,
     setTieOut,
+    setAnswer,
+    setIndexStatus,
     sourceFiles,
     lastError,
   } = useStore();
@@ -103,6 +106,12 @@ export default function App() {
       onFileRegistered: (file) => upsertSourceFile(file),
       onFileRemoved: (id) => removeSourceFile(id),
       onTieoutCompleted: (_runId, result) => setTieOut(result),
+      // Phase 4: index-status dots + cited answers.
+      onIndexingStatus: (fileId, status) => setIndexStatus(fileId, status),
+      onAnswerReady: (answer) => {
+        setAnswer(answer);
+        addMessage({ type: 'status', text: `Cited answer ready (${answer.citations.length} source(s)).` });
+      },
     }).catch(() => {
       setBackendReachable(false);
     });
@@ -137,6 +146,7 @@ export default function App() {
           />
         )}
         <ChatPanel />
+        <AnswerCard />
         <ProposalList />
         {hasReconFiles && <TieOutCard />}
       </div>

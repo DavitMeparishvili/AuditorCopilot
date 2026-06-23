@@ -37,6 +37,9 @@ public sealed class AuditController(
     IOptions<DuckOptions> duckOptions,
     IOptions<ReconciliationOptions> reconciliationOptions,
     IOptions<LettersOptions> lettersOptions,
+    IOptions<AuditorCopilot.Core.Rag.RagOptions> ragOptions,
+    AuditorCopilot.Core.Rag.SuspiciousContentDetector suspiciousDetector,
+    IEnumerable<AuditorCopilot.Core.Embeddings.IEmbedder> embedders,
     ILogger<AuditController> logger,
     ILogger<ExecuteLedgerQueryTool> toolLogger) : ControllerBase
 {
@@ -66,6 +69,8 @@ public sealed class AuditController(
 
         _ = Task.Run(async () =>
         {
+            // Phase 4: per-tier read index handles for this run's RAG retrieval; disposed in finally.
+            var ragIndexes = new List<AuditorCopilot.Core.Rag.IDocumentIndex>();
             try
             {
                 await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = true, activeRunId = runId }, cts.Token);
@@ -108,6 +113,23 @@ public sealed class AuditController(
                 else
                 {
                     availableFiles = fileInspector.Inspect(conn);
+                }
+
+                // Phase 4: when RAG is configured, expose search_documents over the per-tier index DBs
+                // (read path, D59). The AgentRunner adds the terminal answer_question tool + selects
+                // prompt v5 automatically when search_documents is present (D57/D58).
+                var ragEmbedder = embedders.FirstOrDefault();
+                if (ragOptions.Value.Enabled && ragEmbedder is not null)
+                {
+                    var rag = ragOptions.Value;
+                    if (!string.IsNullOrWhiteSpace(rag.EngagementIndexPath))
+                        ragIndexes.Add(new AuditorCopilot.Infrastructure.Rag.SqliteVecIndex(rag.EngagementIndexPath, "engagement"));
+                    if (!string.IsNullOrWhiteSpace(rag.GlobalLibraryRoot) && !string.IsNullOrWhiteSpace(rag.GlobalIndexPath))
+                        ragIndexes.Add(new AuditorCopilot.Infrastructure.Rag.SqliteVecIndex(rag.GlobalIndexPath, "global"));
+
+                    var retriever = new AuditorCopilot.Core.Rag.HybridRetriever(ragEmbedder, ragIndexes, ragOptions);
+                    var searchTool = new AuditorCopilot.Core.Rag.SearchDocumentsTool(retriever, suspiciousDetector);
+                    perRunTools = perRunTools.Append(searchTool).ToList();
                 }
 
                 var materialityThreshold = reconciliationOptions.Value.MaterialityThreshold.HasValue
@@ -224,6 +246,41 @@ public sealed class AuditController(
                     await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
                         new { runId, terminalState = result.Status.ToString(), usage = result.TotalUsage }, cts.Token);
                 }
+                else if (result.Status == RunStatus.AnswerReady && result.Answer != null)
+                {
+                    var ans = result.Answer;
+                    // Immutable answer entry in the hash chain (§4.5/§10).
+                    auditStore.Append(new AuditEntry
+                    {
+                        UserId = userId,
+                        RunId = runId,
+                        EntryType = "answer",
+                        Action = "answer_question",
+                        Reasoning = ans.AnswerText,
+                        CitationsJson = JsonSerializer.Serialize(ans.Citations),
+                        Status = "AnswerReady",
+                        ModelUsed = llmOptions.Value.ModelId,
+                    });
+
+                    await hub.Clients.All.SendAsync(SessionHubEvents.AnswerReady, new
+                    {
+                        runId,
+                        answerText = ans.AnswerText,
+                        anySuspicious = ans.AnySuspicious,
+                        citations = ans.Citations.Select(c => new
+                        {
+                            chunkId = c.ChunkId,
+                            file = c.File,
+                            page = c.Page,
+                            tier = c.Tier,
+                            heading = c.Heading,
+                            snippet = c.Snippet,
+                            suspicious = c.Suspicious,
+                        }),
+                    }, cts.Token);
+                    await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                        new { runId, terminalState = result.Status.ToString(), usage = result.TotalUsage }, cts.Token);
+                }
                 else if (result.Status == RunStatus.FailedLlmUnreachable)
                 {
                     await hub.Clients.All.SendAsync(SessionHubEvents.RunFailed,
@@ -248,6 +305,7 @@ public sealed class AuditController(
             }
             finally
             {
+                foreach (var idx in ragIndexes) (idx as IDisposable)?.Dispose();
                 runLock.Release(runId);
                 await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = false, activeRunId = (string?)null });
             }

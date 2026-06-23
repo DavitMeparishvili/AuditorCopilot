@@ -111,5 +111,47 @@ public sealed class SelectionLoaderTests : IDisposable
         Assert.Equal((decimal)expected, val);
     }
 
+    [Fact]
+    public void DateColumnTypedAsDateNotDecimal()
+    {
+        // Excel passes date cells as serial integers (e.g. 45294 = 2024-01-29).
+        // The loader must NOT infer these as DECIMAL(28,2).
+        var data = MakeData(true, [
+            ["date", "reference", "amount"],
+            ["45294", "REF001", "1500.00"],   // Excel serial for 2024-01-29
+            ["45295", "REF002", "2300.00"]    // Excel serial for 2024-01-30
+        ]);
+        var schema = _loader.Load(_conn, data);
+        var dateCol = schema.Columns.Single(c => c.Name == "date");
+        Assert.Equal("DATE", dateCol.InferredType);
+
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT date FROM selected_range ORDER BY date";
+        using var reader = cmd.ExecuteReader();
+        reader.Read();
+        var first = reader.GetValue(0);
+        // DuckDB returns DATE as DateOnly or DateTime; just verify the year is 2024
+        Assert.Contains("2024", first?.ToString() ?? "");
+    }
+
+    [Fact]
+    public void DateColumnIsoStringStoredAsDate()
+    {
+        // ISO date strings must also be stored as DATE, not VARCHAR.
+        var data = MakeData(true, [
+            ["posting_date", "amount"],
+            ["2024-01-29", "100.00"],
+            ["2024-01-30", "200.00"]
+        ]);
+        var schema = _loader.Load(_conn, data);
+        var dateCol = schema.Columns.Single(c => c.Name == "posting_date");
+        Assert.Equal("DATE", dateCol.InferredType);
+
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM selected_range WHERE posting_date >= DATE '2024-01-30'";
+        var count = Convert.ToInt64(cmd.ExecuteScalar());
+        Assert.Equal(1L, count);
+    }
+
     public void Dispose() => _conn.Dispose();
 }

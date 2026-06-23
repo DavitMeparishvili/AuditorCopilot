@@ -1,0 +1,20 @@
+{
+  "file": "lease.pdf",
+  "parent_headings": [
+    "COMMERCIAL LEASE AGREEMENT",
+    "1",
+    "2",
+    "3",
+    "4.2",
+    "5",
+    "7.1"
+  ],
+  "clause_4_2": {
+    "heading": "4.2",
+    "page_start": 1
+  },
+  "long_clause": {
+    "heading": "5",
+    "min_children": 2
+  }
+}

@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { useStore } from '../store/useStore';
-import { registerFile, removeFile } from '../api/client';
+import { registerFile, removeFile, reindexFile } from '../api/client';
 import { TemplateParametersPanel } from './TemplateParametersPanel';
-import type { FileKind, SourceFile } from '../types';
+import type { FileKind, IndexStatus, SourceFile, Tier } from '../types';
 
 const s: Record<string, React.CSSProperties> = {
   container: { padding: '8px 12px', borderBottom: '1px solid #EDEBE9' },
@@ -23,13 +23,25 @@ const s: Record<string, React.CSSProperties> = {
   err: { color: '#A4262C', fontSize: 11, marginTop: 4 },
 };
 
-const KINDS: FileKind[] = ['ledger', 'bank', 'invoice', 'template', 'other'];
+const KINDS: FileKind[] = ['ledger', 'bank', 'invoice', 'template', 'document', 'other'];
+
+// Phase 4 (§4.9.1): index-status dot colour + label by queue state.
+const INDEX_DOT: Record<IndexStatus, { color: string; label: string }> = {
+  unindexed: { color: '#A19F9D', label: 'unindexed' },
+  queued: { color: '#A19F9D', label: 'queued' },
+  parsing: { color: '#E8A200', label: 'parsing' },
+  embedding: { color: '#E8A200', label: 'embedding' },
+  ready: { color: '#107C10', label: 'ready' },
+  failed: { color: '#A4262C', label: 'failed' },
+  not_indexable: { color: '#A4262C', label: 'no text layer' },
+};
 
 export function SourceDocumentList() {
   const { sourceFiles, upsertSourceFile, removeSourceFile } = useStore();
   const [adding, setAdding] = useState(false);
   const [path, setPath] = useState('');
   const [kind, setKind] = useState<FileKind>('ledger');
+  const [tier, setTier] = useState<Tier>('engagement');
   const [err, setErr] = useState<string | null>(null);
   const [configuringFile, setConfiguringFile] = useState<SourceFile | null>(null);
 
@@ -37,7 +49,9 @@ export function SourceDocumentList() {
     setErr(null);
     if (!path.trim()) return;
     try {
-      const file = await registerFile(path.trim(), kind);
+      const file = kind === 'document'
+        ? await registerFile(path.trim(), kind, tier)
+        : await registerFile(path.trim(), kind);
       // SignalR fileRegistered will also upsert; doing it here keeps the UI snappy.
       upsertSourceFile(file);
       setPath('');
@@ -45,6 +59,10 @@ export function SourceDocumentList() {
     } catch (e) {
       setErr((e as Error).message ?? 'Could not register file');
     }
+  };
+
+  const handleReindex = async (id: string) => {
+    try { await reindexFile(id); } catch (e) { setErr((e as Error).message ?? 'Reindex failed'); }
   };
 
   const handleRemove = async (id: string, fileName: string) => {
@@ -60,12 +78,36 @@ export function SourceDocumentList() {
 
       {sourceFiles.map((f) => (
         <div key={f.id} style={s.row} data-testid={`source-file-${f.id}`}>
-          <span style={f.isStale ? s.dotStale : s.dotFresh}>●</span>
-          <span style={s.name}>{f.fileName}</span>
-          <span style={s.kind}>[{f.kind}]</span>
-          <span style={f.isStale ? s.staleLabel : s.dotFresh} data-testid={`stale-${f.id}`}>
-            {f.isStale ? '⚠ stale' : '✓ fresh'}
-          </span>
+          {f.kind === 'document' ? (
+            <>
+              <span
+                style={{ color: INDEX_DOT[f.indexStatus ?? 'unindexed'].color }}
+                data-testid={`index-dot-${f.id}`}
+                data-status={f.indexStatus ?? 'unindexed'}
+              >
+                ●
+              </span>
+              <span style={s.name}>{f.fileName}</span>
+              <span style={s.kind}>[{f.tier ?? 'engagement'}]</span>
+              <span style={s.kind} data-testid={`index-status-${f.id}`}>
+                {INDEX_DOT[f.indexStatus ?? 'unindexed'].label}
+              </span>
+              {f.indexStatus === 'failed' && (
+                <button style={s.configBtn} onClick={() => handleReindex(f.id)} data-testid={`reindex-${f.id}`}>
+                  Reindex
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <span style={f.isStale ? s.dotStale : s.dotFresh}>●</span>
+              <span style={s.name}>{f.fileName}</span>
+              <span style={s.kind}>[{f.kind}]</span>
+              <span style={f.isStale ? s.staleLabel : s.dotFresh} data-testid={`stale-${f.id}`}>
+                {f.isStale ? '⚠ stale' : '✓ fresh'}
+              </span>
+            </>
+          )}
           {f.kind === 'template' && (
             <button
               style={s.configBtn}
@@ -113,6 +155,17 @@ export function SourceDocumentList() {
               <option key={k} value={k}>{k}</option>
             ))}
           </select>
+          {kind === 'document' && (
+            <select
+              style={s.select}
+              value={tier}
+              onChange={(e) => setTier(e.target.value as Tier)}
+              data-testid="add-file-tier"
+            >
+              <option value="engagement">engagement</option>
+              <option value="global">global</option>
+            </select>
+          )}
           <button style={s.submit} onClick={handleAdd} data-testid="add-file-submit">Add</button>
         </div>
       )}

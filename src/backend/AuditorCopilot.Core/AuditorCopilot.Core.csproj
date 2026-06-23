@@ -17,6 +17,7 @@
     <EmbeddedResource Include="Prompts\agent-system-v2.md" />
     <EmbeddedResource Include="Prompts\agent-system-v3.md" />
     <EmbeddedResource Include="Prompts\agent-system-v4.md" />
+    <EmbeddedResource Include="Prompts\agent-system-v5.md" />
   </ItemGroup>
 
 </Project>

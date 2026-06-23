@@ -5,8 +5,10 @@ using AuditorCopilot.Backend.Services;
 using AuditorCopilot.Core.Agent;
 using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Core.Matching;
+using AuditorCopilot.Core.Embeddings;
 using AuditorCopilot.Core.Models;
 using AuditorCopilot.Core.Normalization;
+using AuditorCopilot.Core.Rag;
 using AuditorCopilot.Core.Reconciliation;
 using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
@@ -14,6 +16,7 @@ using AuditorCopilot.Infrastructure.Files;
 using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Letters;
 using AuditorCopilot.Infrastructure.Llm;
+using AuditorCopilot.Infrastructure.Rag;
 using Microsoft.Extensions.Options;
 
 const int Port = 47810;
@@ -70,6 +73,33 @@ builder.Services.AddOptions<LettersOptions>()
         "Letters:MaxAccountsPerRun must be 1–1000")
     .ValidateOnStart();
 
+// Phase 4 configuration (§4.11). RAG tools register only when EmbeddingModelPath is set.
+// PostConfigure fills the per-scope index-DB defaults (D54) from the engagement/global roots.
+builder.Services.AddOptions<RagOptions>()
+    .Bind(builder.Configuration.GetSection("Rag"))
+    .PostConfigure(o =>
+    {
+        var engRoot = builder.Configuration["Engagement:RootPath"];
+        if (string.IsNullOrWhiteSpace(o.EngagementIndexPath) && !string.IsNullOrWhiteSpace(engRoot))
+            o.EngagementIndexPath = Path.Combine(engRoot, ".audit_index.db");
+        if (string.IsNullOrWhiteSpace(o.GlobalIndexPath) && !string.IsNullOrWhiteSpace(o.GlobalLibraryRoot))
+            o.GlobalIndexPath = Path.Combine(o.GlobalLibraryRoot, ".global_index.db");
+    })
+    .Validate(o => !o.Enabled || File.Exists(Environment.ExpandEnvironmentVariables(o.EmbeddingModelPath!)),
+        "Rag:EmbeddingModelPath is set but the ONNX model file does not exist")
+    .Validate(o => !o.Enabled || File.Exists(Path.Combine(
+            Path.GetDirectoryName(Environment.ExpandEnvironmentVariables(o.EmbeddingModelPath!))!, "vocab.txt")),
+        "Rag:EmbeddingModelPath requires a sibling vocab.txt that does not exist")
+    .Validate(o => o.ChunkSize is >= 16 and <= 512, "Rag:ChunkSize must be 16–512")
+    .Validate(o => o.ChunkOverlap >= 0 && o.ChunkOverlap < o.ChunkSize, "Rag:ChunkOverlap must be ≥ 0 and < Rag:ChunkSize")
+    .Validate(o => o.RrfK > 0, "Rag:RrfK must be > 0")
+    .Validate(o => o.VecTopK >= 1 && o.FtsTopK >= 1 && o.FinalTopN >= 1, "Rag:VecTopK/FtsTopK/FinalTopN must be ≥ 1")
+    .Validate(o => o.FinalTopNMax >= o.FinalTopN, "Rag:FinalTopNMax must be ≥ Rag:FinalTopN")
+    .Validate(o => string.IsNullOrWhiteSpace(o.GlobalLibraryRoot)
+            || Directory.Exists(Environment.ExpandEnvironmentVariables(o.GlobalLibraryRoot)),
+        "Rag:GlobalLibraryRoot is set but the directory does not exist")
+    .ValidateOnStart();
+
 // Core services
 builder.Services.AddSingleton<SessionTokenService>();
 builder.Services.AddSingleton<RunLockService>();
@@ -101,6 +131,24 @@ builder.Services.AddSingleton<GenerateConfirmationLettersTool>(sp =>
         sp.GetRequiredService<ILogger<AuditorCopilot.Infrastructure.Letters.GenerateConfirmationLettersTool>>(),
         sp.GetService<IOptions<AuditorCopilot.Core.Reconciliation.ReconciliationOptions>>(),
         sp.GetRequiredService<AuditorCopilot.Infrastructure.DuckDb.DuckDbConnectionFactory>()));
+
+// Phase 4: RAG. The PDF extractor, the indexing queue store, and the injection detector are always
+// registered (cheap, no model) so document registration + the jobs API work. The embedder, indexer,
+// and SignalR notifier register only when an embedding model is configured (§4.11) so non-RAG
+// deployments are unaffected.
+builder.Services.AddSingleton<IPdfExtractor, PdfPigExtractor>();
+builder.Services.AddSingleton<EmbeddingJobStore>();
+builder.Services.AddSingleton<SuspiciousContentDetector>();
+
+var ragEnabled = !string.IsNullOrWhiteSpace(builder.Configuration["Rag:EmbeddingModelPath"]);
+if (ragEnabled)
+{
+    builder.Services.AddSingleton<OnnxEmbedder>();
+    builder.Services.AddSingleton<IEmbedder>(sp => sp.GetRequiredService<OnnxEmbedder>());
+    builder.Services.AddSingleton<ITokenizer>(sp => sp.GetRequiredService<OnnxEmbedder>());
+    builder.Services.AddSingleton<IIndexingNotifier, AuditorCopilot.Backend.Services.SignalRIndexingNotifier>();
+    builder.Services.AddHostedService<IndexingService>();
+}
 
 // SqlGuard — scoped to engagement root
 builder.Services.AddSingleton<SqlGuard>(sp =>

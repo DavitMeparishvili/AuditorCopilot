@@ -1,6 +1,7 @@
 using AuditorCopilot.Backend.Hubs;
 using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Infrastructure.Files;
+using AuditorCopilot.Infrastructure.Rag;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.SignalR;
 
@@ -10,6 +11,7 @@ namespace AuditorCopilot.Backend.Api;
 [Route("api/files")]
 public sealed class FilesController(
     SourceFileRegistry registry,
+    EmbeddingJobStore jobStore,
     IHubContext<SessionHub> hub,
     ILogger<FilesController> logger) : ControllerBase
 {
@@ -22,7 +24,7 @@ public sealed class FilesController(
         SourceFileRecord record;
         try
         {
-            record = registry.Register(req.FilePath, req.Kind ?? "other");
+            record = registry.Register(req.FilePath, req.Kind ?? "other", req.Tier ?? "engagement");
         }
         catch (UnauthorizedAccessException)
         {
@@ -48,6 +50,10 @@ public sealed class FilesController(
 
         var dto = Dto(record);
         await hub.Clients.All.SendAsync(SessionHubEvents.FileRegistered, new { file = dto });
+        // Phase 4: a registered document also gets an initial indexingStatus (queued or not_indexable).
+        if (string.Equals(record.Kind, "document", StringComparison.OrdinalIgnoreCase))
+            await hub.Clients.All.SendAsync(SessionHubEvents.IndexingStatus,
+                new { fileId = record.Id, status = record.IndexStatus, chunkCount = (int?)null, error = (string?)null });
         return Ok(dto);
     }
 
@@ -56,6 +62,25 @@ public sealed class FilesController(
     {
         var files = registry.List().Select(Dto).ToList();
         return Ok(new { files });
+    }
+
+    /// <summary>POST /api/files/{id}/reindex — re-enqueue a document after a change / staleness (§4.9).
+    /// The worker delete-then-inserts. 404 if unknown; 400 if not a document.</summary>
+    [HttpPost("{id}/reindex")]
+    public async Task<IActionResult> Reindex(string id)
+    {
+        var file = registry.Get(id);
+        if (file is null)
+            return NotFound(Error("NOT_FOUND", "No registered file with that id"));
+        if (!string.Equals(file.Kind, "document", StringComparison.OrdinalIgnoreCase))
+            return BadRequest(Error("VALIDATION", "Only document files can be reindexed"));
+        if (!file.HasTextLayer)
+            return BadRequest(Error("VALIDATION", "File has no extractable text layer (scanned/image PDF)"));
+
+        jobStore.Enqueue(id, file.Tier);
+        await hub.Clients.All.SendAsync(SessionHubEvents.IndexingStatus,
+            new { fileId = id, status = "queued", chunkCount = (int?)null, error = (string?)null });
+        return Accepted(new { file_id = id, status = "queued" });
     }
 
     [HttpDelete("{id}")]
@@ -152,6 +177,9 @@ public sealed class FilesController(
         file_path = r.FilePath,
         file_hash = r.FileHash,
         kind = r.Kind,
+        tier = r.Tier,                                         // Phase 4 (§4.1)
+        index_status = r.IndexStatus,                          // Phase 4 (§4.1): documents only
+        has_text_layer = r.HasTextLayer,
         is_stale = r.IsStale,
         row_count = r.RowCount,
         schema_columns = r.SchemaColumns.Select(c => new { name = c.Name, type = c.DuckDbType }).ToList(),
@@ -194,6 +222,7 @@ public sealed class RegisterFileRequest
 {
     public string FilePath { get; set; } = "";
     public string? Kind { get; set; }
+    public string? Tier { get; set; }   // Phase 4 (§4.1): engagement | global (documents only)
 }
 
 public sealed class BindingFieldRequest

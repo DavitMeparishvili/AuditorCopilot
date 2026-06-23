@@ -1,4 +1,4 @@
-import type { Bootstrap, FileKind, HealthResponse, SourceFile, TemplateBindingSet, TieOutResult } from '../types';
+import type { Bootstrap, FileKind, HealthResponse, IndexStatus, SourceFile, TemplateBindingSet, Tier, TieOutResult } from '../types';
 
 let _bootstrap: Bootstrap | null = null;
 
@@ -92,6 +92,9 @@ interface RawFile {
   file_path: string;
   file_hash?: string;
   kind: FileKind;
+  tier?: Tier;
+  index_status?: IndexStatus | null;
+  has_text_layer?: boolean;
   is_stale: boolean;
   row_count?: number | null;
   schema_columns: { name: string; type: string }[];
@@ -105,6 +108,9 @@ export function mapFile(r: RawFile): SourceFile {
     filePath: r.file_path,
     fileHash: r.file_hash,
     kind: r.kind,
+    tier: r.tier,
+    indexStatus: r.index_status ?? null,
+    hasTextLayer: r.has_text_layer,
     isStale: r.is_stale,
     rowCount: r.row_count ?? null,
     schemaColumns: r.schema_columns ?? [],
@@ -153,13 +159,19 @@ export async function listFiles(): Promise<SourceFile[]> {
   return data.files.map(mapFile);
 }
 
-export async function registerFile(filePath: string, kind: FileKind): Promise<SourceFile> {
+export async function registerFile(filePath: string, kind: FileKind, tier: Tier = 'engagement'): Promise<SourceFile> {
   const res = await apiFetch('/api/files', {
     method: 'POST',
-    body: JSON.stringify({ filePath, kind }),
+    body: JSON.stringify({ filePath, kind, tier }),
   });
   if (!res.ok) throw await readError(res, 'Register file failed');
   return mapFile((await res.json()) as RawFile);
+}
+
+/** Phase 4 (§4.9): re-enqueue a document for indexing. */
+export async function reindexFile(id: string): Promise<void> {
+  const res = await apiFetch(`/api/files/${id}/reindex`, { method: 'POST' });
+  if (!res.ok) throw await readError(res, 'Reindex failed');
 }
 
 export async function removeFile(id: string): Promise<void> {

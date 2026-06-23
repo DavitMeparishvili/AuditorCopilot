@@ -10,6 +10,15 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
 {
     const double NumericThreshold = 0.90;
 
+    // Matches column names that represent dates: "date", "posting_date", "date_value", "trade_dt", etc.
+    // Deliberately excludes "timestamp", "period", "time" — those are either not pure-date or too generic.
+    // Excel stores dates as integer OA-date serials which look like decimals; this guard prevents
+    // them from being inferred as DECIMAL(28,2).
+    static readonly System.Text.RegularExpressions.Regex DateColumnPattern =
+        new(@"(^|_)date($|_)|(^|_)dt($|_)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase |
+            System.Text.RegularExpressions.RegexOptions.Compiled);
+
     /// <summary>
     /// Loads selection data into the provided DuckDB connection as table 'selected_range'.
     /// Returns the schema inferred from the data.
@@ -33,10 +42,13 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
         // Infer column types
         var columnInfos = new List<CoreColumnInfo>();
         var isNumeric = new bool[colCount];
+        var isDateLike = new bool[colCount];
         var unparseableCounts = new int[colCount];
 
         for (var c = 0; c < colCount; c++)
         {
+            isDateLike[c] = DateColumnPattern.IsMatch(headers[c]);
+
             int total = 0, parsed = 0;
             foreach (var row in dataRows)
             {
@@ -46,7 +58,9 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
                 total++;
                 if (TryParseDecimal(cell.ToString()!, out _)) parsed++;
             }
-            isNumeric[c] = total > 0 && (double)parsed / total >= NumericThreshold;
+            // Date-like columns must never be typed as DECIMAL even if all values look numeric
+            // (Excel serial dates are integers — 45294 = 2024-01-29, etc.)
+            isNumeric[c] = !isDateLike[c] && total > 0 && (double)parsed / total >= NumericThreshold;
 
             // Count unparseables in numeric columns
             if (isNumeric[c])
@@ -60,11 +74,12 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
                 }
             }
 
+            string inferredType = isNumeric[c] ? "DECIMAL(28,2)" : (isDateLike[c] ? "DATE" : "VARCHAR");
             columnInfos.Add(new CoreColumnInfo(
                 headers[c],
                 hasHeaders && c < headerRow.Count ? headerRow[c]?.ToString() ?? headers[c] : headers[c],
                 colLetters[c],
-                isNumeric[c] ? "DECIMAL(28,2)" : "VARCHAR",
+                inferredType,
                 unparseableCounts[c]));
         }
 
@@ -74,7 +89,7 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
         int dataStartRow = startRow + (hasHeaders ? 1 : 0);
 
         // Create the table in DuckDB
-        CreateTable(conn, "selected_range", columnInfos, dataRows, isNumeric, dataStartRow);
+        CreateTable(conn, "selected_range", columnInfos, dataRows, isNumeric, isDateLike, dataStartRow);
 
         logger.LogInformation("Loaded {RowCount} rows into selected_range ({ColCount} columns)",
             dataRows.Count, colCount);
@@ -83,7 +98,7 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
     }
 
     static void CreateTable(DuckDBConnection conn, string tableName, List<CoreColumnInfo> cols,
-        List<IReadOnlyList<object?>> rows, bool[] isNumeric, int dataStartRow)
+        List<IReadOnlyList<object?>> rows, bool[] isNumeric, bool[] isDateLike, int dataStartRow)
     {
         var sb = new StringBuilder();
         sb.Append($"CREATE OR REPLACE TABLE {tableName} (_row_num INTEGER, ");
@@ -123,6 +138,13 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
                         else
                             insertSb.Append("NULL");
                     }
+                    else if (isDateLike[c])
+                    {
+                        if (TryConvertToIsoDate(cellVal.ToString()!, out var iso))
+                            insertSb.Append($"DATE '{iso}'");
+                        else
+                            insertSb.Append("NULL");
+                    }
                     else
                     {
                         insertSb.Append('\'').Append(cellVal.ToString()!.Replace("'", "''")).Append('\'');
@@ -136,6 +158,42 @@ public sealed class SelectionLoader(ILogger<SelectionLoader> logger)
             insCmd.CommandText = insertSb.ToString();
             insCmd.ExecuteNonQuery();
         }
+    }
+
+    /// <summary>
+    /// Converts a cell value to an ISO date string (yyyy-MM-dd).
+    /// Handles Excel OA-date serials (e.g. 45294 → "2024-01-29") and common date string formats.
+    /// </summary>
+    static bool TryConvertToIsoDate(string s, out string isoDate)
+    {
+        isoDate = "";
+        s = s.Trim();
+        if (string.IsNullOrEmpty(s)) return false;
+
+        // Excel OA-date serial: a plain integer (or decimal) in the valid OA-date range.
+        // 1 = 1900-01-01, 2958465 = 9999-12-31. DateTime.FromOADate handles the Excel
+        // 1900 leap-year bug (serial 60 = Feb 28 1900, not Feb 29).
+        if (double.TryParse(s, System.Globalization.NumberStyles.Any,
+            System.Globalization.CultureInfo.InvariantCulture, out var serial)
+            && serial >= 1 && serial <= 2958465)
+        {
+            try
+            {
+                isoDate = DateTime.FromOADate(serial).ToString("yyyy-MM-dd");
+                return true;
+            }
+            catch { }
+        }
+
+        // Attempt general date string parsing (handles YYYY-MM-DD, MM/DD/YYYY, DD/MM/YYYY, etc.)
+        if (DateTime.TryParse(s, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None, out var dt))
+        {
+            isoDate = dt.ToString("yyyy-MM-dd");
+            return true;
+        }
+
+        return false;
     }
 
     static string[] BuildHeaders(IReadOnlyList<object?> headerRow, int colCount, bool hasHeaders)

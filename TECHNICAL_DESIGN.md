@@ -1161,6 +1161,17 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 
 **Definition of done:** index a lease PDF → ask *"does this lease allow early termination?"* → cited answer pointing to the correct clause/page; and a mixed query correctly calls both tools.
 
+> **Status: implemented.** Executable spec `specs/PHASE_4_IFRS_CONTRACT_QA.md`; in-task decisions in
+> `docs/ADR-004-phase4-rag.md`; E2E checklist `specs/PHASE_4_E2E_RESULTS.md`. Local PDF→chunk→ONNX-embed→
+> hybrid (vector + FTS5 / RRF) retrieval across engagement + global tiers; `search_documents` +
+> terminal `answer_question` with structural citation-or-refuse; async single-flight indexer with
+> `document_indexed` in the hash chain; AnswerCard + document tier/index-dot UI; system prompt v5. The
+> index lives in per-scope `.audit_index.db`/`.global_index.db` sidecars (D54, **supersedes** the Phase 3
+> §10 prediction that `document_chunks` would be audit.db v3 — only the `embedding_jobs` queue + the
+> `source_files.tier` column went into audit.db migration v3). v1 ships a managed brute-force cosine
+> fallback instead of native `sqlite-vec` (ADR-004 §3); the ONNX model is loaded from a configured path
+> (not committed).
+
 ---
 
 ### Phase 5 — v1 cross-cutting (size: M)

@@ -1,6 +1,6 @@
 import * as signalR from '@microsoft/signalr';
 import { getBootstrap, mapFile, mapTieOut } from './client';
-import type { Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
+import type { Answer, AnswerCitation, IndexStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
 
 export interface SignalRHandlers {
   onRunStarted?: (runId: string) => void;
@@ -14,6 +14,19 @@ export interface SignalRHandlers {
   onFileRegistered?: (file: SourceFile) => void;
   onFileRemoved?: (id: string) => void;
   onTieoutCompleted?: (runId: string, result: TieOutResult) => void;
+  // Phase 4
+  onIndexingStatus?: (fileId: string, status: IndexStatus, chunkCount?: number, error?: string) => void;
+  onAnswerReady?: (answer: Answer) => void;
+}
+
+interface RawAnswerCitation {
+  chunkId: string;
+  file: string;
+  page: number;
+  tier: 'engagement' | 'global';
+  heading?: string | null;
+  snippet: string;
+  suspicious: boolean;
 }
 
 export async function connectSignalR(handlers: SignalRHandlers): Promise<signalR.HubConnection> {
@@ -56,6 +69,22 @@ export async function connectSignalR(handlers: SignalRHandlers): Promise<signalR
   if (handlers.onTieoutCompleted)
     connection.on('tieoutCompleted', (d: { runId: string; result: Parameters<typeof mapTieOut>[0] }) =>
       handlers.onTieoutCompleted!(d.runId, mapTieOut(d.result)));
+
+  if (handlers.onIndexingStatus)
+    connection.on('indexingStatus', (d: { fileId: string; status: IndexStatus; chunkCount?: number; error?: string }) =>
+      handlers.onIndexingStatus!(d.fileId, d.status, d.chunkCount, d.error));
+  if (handlers.onAnswerReady)
+    connection.on('answerReady',
+      (d: { runId: string; answerText: string; anySuspicious: boolean; citations: RawAnswerCitation[] }) =>
+        handlers.onAnswerReady!({
+          runId: d.runId,
+          answerText: d.answerText,
+          anySuspicious: d.anySuspicious,
+          citations: (d.citations ?? []).map((c): AnswerCitation => ({
+            chunkId: c.chunkId, file: c.file, page: c.page, tier: c.tier,
+            heading: c.heading ?? null, snippet: c.snippet, suspicious: c.suspicious,
+          })),
+        }));
 
   await connection.start();
   return connection;

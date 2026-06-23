@@ -116,6 +116,113 @@ The full demo script is in `specs/PHASE_2_E2E_RESULTS.md`.
 
 ---
 
+## Phase 3 — Confirmation Letters (batch `.docx` generation)
+
+Phase 3 adds the first document-generation vertical: the agent queries an AR/AP aging file via
+DuckDB, filters accounts above materiality, and calls `generate_confirmation_letters` to produce one
+`.docx` per qualifying account from a registered Word template — headless, no Word install, no cloud
+upload. Every generated file is hash-tracked and written to the hash-chained audit log as a
+`document_generated` entry.
+
+### Registering a template
+
+In **Source Documents**, **+ Add file**, paste the full path to a `.docx` file, choose kind
+`template`, and **Add**. The registry scans the template for `{{FieldName}}` placeholders and stores
+them — these become the merge fields the agent (or the Template Parameters panel) must supply.
+
+### Generating letters
+
+With an aging file (`ledger` or `invoice`) and a template registered, prompt e.g.
+*"Generate confirmation letters for all AR accounts above materiality"*. The agent queries the aging
+file via DuckDB (using `normalize_amount` for currency columns), filters by the configured
+`Reconciliation:MaterialityThreshold`, then calls `generate_confirmation_letters`. A
+**LetterGenerationCard** shows progress; on completion a **GeneratedDocumentList** renders one row
+per output file (account name, balance, path, copy-path button). `VerifyChain()` passes with the
+new entries; re-running the same prompt produces byte-identical output.
+
+### Phase 3.5 — Template bindings
+
+The **Template Parameters** panel (click the ⚙ icon on a template row) lists every discovered
+placeholder with a configurable source: **column** (a column from the bound aging file),
+**constant** (a fixed string), **today** (today's date ± offset days, formatted), or **ask me**
+(the agent asks the auditor at generation time). Once bindings are saved, the agent needs only
+the intent and answers to `ask` fields — it no longer hand-maps column names. Re-running with the
+same bindings is byte-deterministic; changing a binding updates only that field.
+
+Phase 3 config keys (defaults shown — most optional if template bindings cover them):
+`Letters:AuditFirmName` (constant fallback), `Letters:ConfirmationDeadlineDays` `14`,
+`Letters:BalanceAsOfDate` (e.g. `"June 30, 2026"`), `Letters:ConfirmationReplyEmail`,
+`Letters:OutputFolder` (default: `{Engagement:RootPath}/letters/output`),
+`Letters:MaxAccountsPerRun` `200`.
+
+The full demo script is in `specs/PHASE_3_E2E_RESULTS.md`.
+
+---
+
+## Phase 4 — IFRS / Contract Q&A (local RAG)
+
+Phase 4 adds a fully local document pipeline: PDF parsing → semantic chunking → **local ONNX
+embeddings** → SQLite vector + FTS5 **hybrid retrieval** → **cited answers**. Raw documents never
+leave the machine; only the question + retrieved snippets transit to the LLM. Two index tiers are
+searched and layered: the **engagement** tier (this client's evidence) and an optional firm-wide
+**global** library (firm policy / IFRS interpretations).
+
+### Enabling RAG (model dev path)
+
+The embedder is **all-MiniLM-L6-v2** (ONNX, 384-dim). The model (~90 MB) + its `vocab.txt` are **not
+committed**. Download both into a folder and point the config at the `.onnx` file (the `vocab.txt`
+must sit beside it):
+
+```bash
+# e.g. from the sentence-transformers/all-MiniLM-L6-v2 ONNX export:
+#   models/all-MiniLM-L6-v2.onnx
+#   models/vocab.txt
+dotnet user-secrets set "Rag:EmbeddingModelPath" "C:/path/to/models/all-MiniLM-L6-v2.onnx" \
+  --project src/backend/AuditorCopilot.Backend
+
+# optional firm-wide global library directory
+dotnet user-secrets set "Rag:GlobalLibraryRoot" "C:/path/to/firm/library" \
+  --project src/backend/AuditorCopilot.Backend
+```
+
+RAG tools register **only** when `Rag:EmbeddingModelPath` is set, so non-RAG deployments are
+unaffected. The v1 vector store uses a managed brute-force cosine scan + built-in FTS5 (no native
+`sqlite-vec` dependency — see ADR-004).
+
+### Generate the golden document fixtures
+
+```bash
+dotnet run --project tools/make-golden-rag
+# Writes lease.pdf, ifrs16_policy.pdf, injection.pdf + *.json into tests/fixtures/golden/rag/
+```
+
+### Registering & indexing documents
+
+In **Source Documents**, **+ Add file**, choose kind `document`, pick a **tier**
+(engagement / global), and **Add**. The file is parsed, chunked, and embedded **locally** by a
+background indexer; the status dot goes `unindexed → queued → parsing → embedding → ready` (or
+`failed` with a **Reindex** action). Image-only/scanned PDFs register but show *no text layer* and
+are never silently indexed empty. The index lives in a regenerable `.audit_index.db` sidecar under
+the engagement folder (global → `.global_index.db` under the library root); the **immutable** record
+of indexing is a `document_indexed` entry in the hash chain.
+
+### Asking cited questions
+
+Ask a natural-language question about an indexed document, e.g. *"Does the ClientX lease allow early
+termination, and what does our firm's IFRS-16 policy say about it?"* The agent calls
+`search_documents` (local embed → hybrid retrieval across both tiers), then `answer_question` with an
+answer and **≥ 1 citation per claim**. The backend verifies every citation points at a chunk actually
+retrieved this run (**citation-or-refuse**) and re-derives its file/page/tier from the trusted index.
+An **AnswerCard** renders the cited answer with expandable, tier-badged citations. An un-retrievable
+question (*"what is the CEO's home address?"*) makes the agent **refuse** in plain text — no fabricated
+answer, no citation. Instruction-like text inside a source is flagged ("⚠ verify carefully") but never
+changes the agent's behavior (layered injection defenses, §8.3).
+
+Phase 4 config keys (defaults): `Rag:ChunkSize` `256`, `Rag:ChunkOverlap` `32`, `Rag:VecTopK`/`FtsTopK`
+`20`, `Rag:RrfK` `60`, `Rag:FinalTopN` `6`. The full demo script is in `specs/PHASE_4_E2E_RESULTS.md`.
+
+---
+
 ## Development workflow
 
 ```bash
@@ -166,7 +273,13 @@ AuditorCopilot/
 | `POST /api/audit/chat` | Bearer | Start an agent run |
 | `POST /api/audit/commit` | Bearer | Record approve/reject/stale |
 | `POST /api/audit/runs/{id}/cancel` | Bearer | Cancel active run |
-| SignalR `/hubs/session` | Bearer (`access_token` param) | Real-time events |
+| `POST /api/files` (`kind`,`tier`) | Bearer | Register a file / document (enqueues indexing) |
+| `POST /api/files/{id}/reindex` | Bearer | Re-enqueue a document for indexing |
+| `GET /api/index/jobs` | Bearer | Indexing-queue status (the status dots) |
+| SignalR `/hubs/session` | Bearer (`access_token` param) | Real-time events (`indexingStatus`, `answerReady`) |
+
+> RAG retrieval and answering have **no endpoint** — they run only inside an agent run via the guarded
+> `search_documents` / `answer_question` tools (D59), driven by `POST /api/audit/chat`.
 
 ---
 
@@ -182,6 +295,16 @@ All keys live in `appsettings.json` / user-secrets. Secrets **never** in committ
 | `Agent:MaxIterations` | `15` | Safety rail R1 |
 | `Duck:StatementTimeoutSeconds` | `30` | Safety rail R3 |
 | `Audit:DbPath` | `%LOCALAPPDATA%/AuditorCopilot/audit.db` | SQLite audit log |
+| `Letters:AuditFirmName` | *(optional)* | Constant fallback for `{{AuditFirmName}}` if no binding set |
+| `Letters:ConfirmationDeadlineDays` | `14` | Days from today for `{{ConfirmationDeadline}}` |
+| `Letters:BalanceAsOfDate` | *(optional)* | e.g. `"June 30, 2026"` — injected into letters |
+| `Letters:ConfirmationReplyEmail` | *(optional)* | Reply-to address constant fallback |
+| `Letters:OutputFolder` | `{Engagement:RootPath}/letters/output` | Where generated `.docx` files are written |
+| `Letters:MaxAccountsPerRun` | `200` | Safety cap on batch size |
+| `Rag:EmbeddingModelPath` | *(unset = RAG off)* | `all-MiniLM-L6-v2.onnx`; sibling `vocab.txt` required |
+| `Rag:GlobalLibraryRoot` | *(optional)* | Firm-wide global tier directory |
+| `Rag:ChunkSize` / `Rag:ChunkOverlap` | `256` / `32` | Child token budget (= model window) / overlap |
+| `Rag:VecTopK` / `Rag:FtsTopK` / `Rag:RrfK` / `Rag:FinalTopN` | `20` / `20` / `60` / `6` | Hybrid-retrieval knobs |
 
 ---
 

@@ -28,6 +28,40 @@ When joining ledger to bank, join on reference/transaction IDs, not on amounts. 
 
 **DuckDB SQL restrictions:** `LEFT ANTI JOIN` is **not valid syntax** — use `LEFT JOIN ... WHERE right_table.col IS NULL` or `NOT EXISTS (SELECT 1 FROM ... WHERE ...)` instead.
 
+## Ledger-bank reconciliation
+
+Two distinct discrepancy types require different responses — **never conflate them**:
+
+**Type A — Amount mismatches** (reference found in both files but amounts differ):
+- Join on `(date, reference)` **only** — if you include amount in the join condition, a mis-stated amount will look like a missing transaction instead of a mismatch.
+- For each row returned, emit a proposal to correct the ledger cell to the bank amount.
+- Cell address = amount column letter (from selection schema) + `_row_num`.
+
+**Type B — Missing transactions** (reference in one file only):
+- `emit_proposals` cannot add or delete rows — report these in plain text only.
+
+Run as two separate queries (replace `<bank_path>`, `<date_col>`, `<ref_col>`, `<amount_col>` with actual names from the file schemas in the user message):
+
+```sql
+-- Query 1: amount mismatches → emit proposals
+SELECT l._row_num, l.reference, l.date,
+       l.amount AS ledger_amount,
+       normalize_amount(CAST(b.<amount_col> AS VARCHAR)) AS bank_amount
+FROM selected_range l
+JOIN read_csv_auto('<bank_path>') b
+  ON l.date = b.<date_col> AND l.reference = b.<ref_col>
+WHERE ABS(l.amount - normalize_amount(CAST(b.<amount_col> AS VARCHAR))) > 0.005
+
+-- Query 2: missing from bank → plain-text report only, no proposals
+SELECT l._row_num, l.reference, l.date, l.amount
+FROM selected_range l
+LEFT JOIN read_csv_auto('<bank_path>') b
+  ON l.date = b.<date_col> AND l.reference = b.<ref_col>
+WHERE b.<ref_col> IS NULL
+```
+
+`selected_range.amount` is pre-normalised — **do not** wrap it in `normalize_amount()`.
+
 ## Fuzzy matching
 
 When vendor names, payees, or references don't exactly match across files, call `find_fuzzy_matches` with the relevant columns (e.g. invoice vendor names as `query_values`, ledger vendor names as `candidate_values`). The tool returns a deterministic confidence score per value — you never compute the score yourself.
