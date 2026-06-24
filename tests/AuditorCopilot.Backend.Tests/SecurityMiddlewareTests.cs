@@ -88,6 +88,43 @@ public sealed class SecurityMiddlewareTests
         Assert.Equal(1, nextCalled);
     }
 
+    // ── Phase 5 (§6, T-544): token-auth across ALL routes incl. the new ones ──
+
+    [Theory]
+    [InlineData("/api/models")]
+    [InlineData("/api/skills")]
+    [InlineData("/api/settings/llm-key")]
+    [InlineData("/api/settings/llm-key-status")]
+    [InlineData("/api/health/llm")]
+    [InlineData("/api/audit/chat")]
+    [InlineData("/hubs/session")]
+    public async Task EveryProtectedRoute_MissingToken_Returns401(string path)
+    {
+        var ctx = BuildContext(path: path); // no token
+        Assert.Equal(401, await InvokeAsync(ctx));
+    }
+
+    [Theory]
+    [InlineData("/api/models")]
+    [InlineData("/api/skills")]
+    [InlineData("/api/settings/llm-key-status")]
+    [InlineData("/api/health/llm")]
+    public async Task NewRoutes_WithValidToken_PassThrough(string path)
+    {
+        int nextCalled = 0;
+        var middleware = new SecurityMiddleware(_ => { nextCalled++; return Task.CompletedTask; }, _tokenService);
+        var ctx = BuildContext(path: path, authHeader: $"Bearer {_tokenService.Token}");
+        await middleware.InvokeAsync(ctx);
+        Assert.Equal(1, nextCalled);
+    }
+
+    [Fact]
+    public async Task HealthLlmRoute_BadHost_Rejected()
+    {
+        var ctx = BuildContext(path: "/api/health/llm", host: "evil.com", authHeader: $"Bearer {_tokenService.Token}");
+        Assert.Equal(400, await InvokeAsync(ctx));
+    }
+
     [Fact]
     public async Task HealthzExemptFromToken()
     {

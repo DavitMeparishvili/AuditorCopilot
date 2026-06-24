@@ -22,6 +22,14 @@ public sealed class AuditEntry
     public int? PromptTokens { get; set; }
     public int? CompletionTokens { get; set; }
     public string? EstCostUsd { get; set; }
+
+    // Phase 5 (D65/D66, §4.4). All nullable. skill_hash + run_mode are appended to the hashed
+    // payload ONLY when non-null (so pre-Phase-5 rows hash identically); skill_ids is stored but
+    // not hashed (it is implied by skill_hash).
+    public string? SkillIds { get; set; }   // JSON array of enabled skill ids
+    public string? SkillHash { get; set; }  // combined SHA-256 of enabled-skill instruction texts
+    public string? RunMode { get; set; }    // 'agent' | 'chat'
+
     public string PrevHash { get; set; } = "";
     public string Hash { get; set; } = "";
 }

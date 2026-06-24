@@ -17,7 +17,7 @@ public sealed class AgentRunnerTests
         var tools = new List<IToolHandler> { new EchoTool() };
         var validator = new ProposalValidator(NullLogger<ProposalValidator>.Instance);
         return new AgentRunner(
-            gateway,
+            new StubGatewayResolver(gateway),
             tools,
             validator,
             Options.Create(opts ?? new AgentOptions()),
@@ -171,6 +171,36 @@ public sealed class AgentRunnerTests
 }
 
 // ── Test doubles ──
+
+/// <summary>
+/// One-line shim that wraps a mock <see cref="ILlmGateway"/> in an <see cref="ILlmGatewayResolver"/>
+/// (§4.1 risk mitigation): all Phase 1–4 AgentRunner tests inject this around their scripted gateway.
+/// Optionally maps presetId → modelId so preset-routing tests can assert the resolved model.
+/// </summary>
+sealed class StubGatewayResolver(
+    ILlmGateway gateway,
+    string modelId = "test-model",
+    string provider = "anthropic",
+    string defaultPresetId = "default",
+    IReadOnlyDictionary<string, string>? presetToModel = null) : ILlmGatewayResolver
+{
+    public ILlmGateway? LastResolvedGateway { get; private set; }
+    public string? LastPresetId { get; private set; }
+
+    public IReadOnlyList<ModelPreset> Presets { get; } =
+        [new ModelPreset { Id = defaultPresetId, DisplayName = defaultPresetId, Provider = provider, ModelId = modelId }];
+
+    public string DefaultPresetId => defaultPresetId;
+
+    public ResolvedGateway Resolve(string? presetId)
+    {
+        LastPresetId = presetId;
+        LastResolvedGateway = gateway;
+        var m = presetId is not null && presetToModel is not null && presetToModel.TryGetValue(presetId, out var mapped)
+            ? mapped : modelId;
+        return new ResolvedGateway(gateway, m, LlmRequestSettings.Default, presetId ?? defaultPresetId, provider);
+    }
+}
 
 sealed class EchoTool : IToolHandler
 {

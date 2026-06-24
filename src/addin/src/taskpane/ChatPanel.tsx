@@ -1,7 +1,9 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { useStore } from '../store/useStore';
 import { captureSelection } from '../office/excel';
 import { postChat, cancelRun } from '../api/client';
+import { ModelSwitcher } from './ModelSwitcher';
+import { ModeToggle } from './ModeToggle';
 
 const styles: Record<string, React.CSSProperties> = {
   panel: { display: 'flex', flexDirection: 'column', padding: '8px 12px', gap: 8, borderBottom: '1px solid #EDEBE9' },
@@ -47,6 +49,16 @@ const styles: Record<string, React.CSSProperties> = {
     alignSelf: 'flex-end',
   },
   headers: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexShrink: 0 },
+  controls: { display: 'flex', alignItems: 'center', gap: 10, fontSize: 12, flexShrink: 0, flexWrap: 'wrap' },
+  queue: {
+    fontSize: 12,
+    color: '#5C2E16',
+    background: '#FFF4CE',
+    border: '1px solid #F2D98C',
+    borderRadius: 2,
+    padding: '4px 8px',
+    flexShrink: 0,
+  },
   narration: {
     minHeight: 20,
     maxHeight: 160,
@@ -61,7 +73,10 @@ const styles: Record<string, React.CSSProperties> = {
 export function ChatPanel() {
   const [prompt, setPrompt] = useState('');
   const [hasHeaders, setHasHeaders] = useState(true);
-  const { busy, activeRunId, messages, narration, addMessage, setError, resetRun } = useStore();
+  const {
+    busy, activeRunId, messages, narration, addMessage, setError, resetRun,
+    selectedPresetId, mode, enabledSkillIds, queuePosition, setQueuePosition,
+  } = useStore();
 
   const handleSend = async () => {
     if (!prompt.trim() || busy) return;
@@ -83,18 +98,32 @@ export function ChatPanel() {
       .messages.filter((m) => m.type === 'user' || m.type === 'assistant')
       .map((m) => ({ role: m.type as 'user' | 'assistant', content: m.text }));
 
-    const payload = { prompt: prompt.trim(), selection: { ...selection, hasHeaders }, history };
+    const payload = {
+      prompt: prompt.trim(),
+      selection: { ...selection, hasHeaders },
+      history,
+      // Phase 5: route the chosen preset/mode/skills with the request.
+      presetId: selectedPresetId ?? undefined,
+      mode,
+      enabledSkillIds,
+    };
 
     try {
       addMessage({ type: 'user', text: prompt.trim() });
       setPrompt('');
-      await postChat(payload);
+      const res = await postChat(payload);
+      // Phase 5 (D69): a queued run surfaces its position instead of a hard reject.
+      if (res.queued && (res.position ?? 0) > 0) {
+        setQueuePosition(res.position ?? 1);
+      } else {
+        setQueuePosition(null);
+      }
     } catch (e: unknown) {
       const err = e as { code?: string; message?: string };
-      if (err?.code === 'AGENT_BUSY') {
-        setError('Another run is in progress. Wait for it to complete.');
-      } else if (err?.code === 'LLM_UNREACHABLE') {
+      if (err?.code === 'LLM_UNREACHABLE') {
         setError('AI reasoning unavailable — check your connection. Local data is untouched.');
+      } else if (err?.code === 'CONFIG') {
+        setError(err?.message ?? 'Model not configured — set an API key in Settings.');
       } else {
         setError(err?.message ?? 'Request failed');
       }
@@ -129,6 +158,15 @@ export function ChatPanel() {
         </div>
       )}
       {narration && <div style={styles.narration}>{narration}</div>}
+      {queuePosition != null && queuePosition > 0 && (
+        <div style={styles.queue} data-testid="queue-indicator" role="status">
+          Agent busy — queued (position {queuePosition})
+        </div>
+      )}
+      <div style={styles.controls}>
+        <ModelSwitcher />
+        <ModeToggle />
+      </div>
       <div style={styles.headers}>
         <label>
           <input

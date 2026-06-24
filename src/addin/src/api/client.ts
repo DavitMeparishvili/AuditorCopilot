@@ -1,4 +1,4 @@
-import type { Bootstrap, FileKind, HealthResponse, IndexStatus, SourceFile, TemplateBindingSet, Tier, TieOutResult } from '../types';
+import type { Bootstrap, FileKind, HealthResponse, IndexStatus, KeyStatus, ModelPreset, RunMode, SkillMeta, SourceFile, TemplateBindingSet, Tier, TieOutResult } from '../types';
 
 let _bootstrap: Bootstrap | null = null;
 
@@ -39,7 +39,11 @@ export async function postChat(payload: {
   prompt: string;
   selection: SelectionPayload;
   history?: ChatTurn[];
-}): Promise<{ run_id: string }> {
+  // Phase 5 (§4.10): all optional; backend defaults preserve current behavior.
+  presetId?: string;
+  mode?: RunMode;
+  enabledSkillIds?: string[];
+}): Promise<{ run_id: string; queued?: boolean; position?: number }> {
   const res = await apiFetch('/api/audit/chat', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -51,7 +55,37 @@ export async function postChat(payload: {
       { code: err?.error?.code ?? 'UNKNOWN', status: res.status }
     );
   }
-  return res.json() as Promise<{ run_id: string }>;
+  return res.json() as Promise<{ run_id: string; queued?: boolean; position?: number }>;
+}
+
+// ── Phase 5 (§4.11): models, skills, BYO-key ─────────────────────────────────
+
+export async function getModels(): Promise<{ presets: ModelPreset[]; defaultPresetId: string }> {
+  const res = await apiFetch('/api/models');
+  if (!res.ok) throw await readError(res, 'Get models failed');
+  return res.json() as Promise<{ presets: ModelPreset[]; defaultPresetId: string }>;
+}
+
+export async function getSkills(): Promise<SkillMeta[]> {
+  const res = await apiFetch('/api/skills');
+  if (!res.ok) throw await readError(res, 'Get skills failed');
+  const data = (await res.json()) as { skills: SkillMeta[] };
+  return data.skills ?? [];
+}
+
+export async function getLlmKeyStatus(): Promise<KeyStatus[]> {
+  const res = await apiFetch('/api/settings/llm-key-status');
+  if (!res.ok) throw await readError(res, 'Get key status failed');
+  const data = (await res.json()) as { providers: KeyStatus[] };
+  return data.providers ?? [];
+}
+
+export async function setLlmKey(provider: string, apiKey: string): Promise<void> {
+  const res = await apiFetch('/api/settings/llm-key', {
+    method: 'PUT',
+    body: JSON.stringify({ provider, apiKey }),
+  });
+  if (!res.ok) throw await readError(res, 'Set key failed');
 }
 
 export async function postCommit(payload: {

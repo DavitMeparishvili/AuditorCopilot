@@ -7,6 +7,8 @@ using AuditorCopilot.Core.Agent;
 using AuditorCopilot.Core.LetterGeneration;
 using AuditorCopilot.Core.Models;
 using AuditorCopilot.Core.Reconciliation;
+using AuditorCopilot.Core.Security;
+using AuditorCopilot.Core.Skills;
 using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.DuckDb;
@@ -32,8 +34,10 @@ public sealed class AuditController(
     SourceFileRegistry sourceFiles,
     FindFuzzyMatchesTool fuzzyTool,
     GenerateConfirmationLettersTool generateLettersTool,
+    ILlmGatewayResolver gatewayResolver,
+    ISkillRegistry skillRegistry,
+    IPiiMasker piiMasker,
     IHubContext<SessionHub> hub,
-    IOptions<LlmOptions> llmOptions,
     IOptions<DuckOptions> duckOptions,
     IOptions<ReconciliationOptions> reconciliationOptions,
     IOptions<LettersOptions> lettersOptions,
@@ -51,26 +55,58 @@ public sealed class AuditController(
 
         var runId = Guid.NewGuid().ToString();
 
-        if (!runLock.TryAcquire(runId, out var cts))
+        var userId = Environment.UserName;
+        var mode = RunModeExtensions.ParseRunMode(req.Mode);
+
+        // Phase 5 (D60): resolve the preset for audit logging (the concrete provider/model). The
+        // AgentRunner resolves again internally — the gateway is cached, so both see the same preset.
+        string modelUsed;
+        try
         {
-            var (_, activeId) = runLock.GetState();
-            return Conflict(Error("AGENT_BUSY", "Another run is active", new { active_run_id = activeId }));
+            var resolved = gatewayResolver.Resolve(req.PresetId);
+            modelUsed = $"{resolved.Provider}/{resolved.ModelId}";
+        }
+        catch (ConfigurationException ex)
+        {
+            return UnprocessableEntity(Error("CONFIG", ex.Message));
         }
 
-        // Log run_started
-        var userId = Environment.UserName;
+        // Phase 5 (D64/D65): resolve enabled skills → instructions block + provenance. Unknown ids dropped.
+        var skillSelection = skillRegistry.GetEnabled(req.EnabledSkillIds);
+
+        // Phase 5 (D69): start now, or enqueue with a surfaced position (no hard reject).
+        var acq = runLock.TryAcquireOrEnqueue(runId);
+
+        // Log run_started with the resolved model + run_mode + skill provenance.
         auditStore.Append(new AuditEntry
         {
             UserId = userId,
             RunId = runId,
             EntryType = "run_started",
-            ModelUsed = llmOptions.Value.ModelId,
+            ModelUsed = modelUsed,
+            RunMode = mode.ToWire(),
+            SkillIds = skillSelection.SkillIdsJson,
+            SkillHash = skillSelection.CombinedSkillHash,
         });
 
         _ = Task.Run(async () =>
         {
             // Phase 4: per-tier read index handles for this run's RAG retrieval; disposed in finally.
             var ragIndexes = new List<AuditorCopilot.Core.Rag.IDocumentIndex>();
+
+            // Phase 5 (D69): if queued, wait until promoted to the head; if cancelled while queued, stop.
+            CancellationTokenSource cts;
+            try
+            {
+                cts = acq.Started ? acq.Cts! : await acq.Turn!;
+            }
+            catch (OperationCanceledException)
+            {
+                await hub.Clients.All.SendAsync(SessionHubEvents.RunCompleted,
+                    new { runId, terminalState = "Cancelled" });
+                return;
+            }
+
             try
             {
                 await hub.Clients.All.SendAsync(SessionHubEvents.LockChanged, new { busy = true, activeRunId = runId }, cts.Token);
@@ -101,7 +137,7 @@ public sealed class AuditController(
 
                     generateLettersTool.RunId    = runId;
                     generateLettersTool.UserId   = userId;
-                    generateLettersTool.ModelUsed = llmOptions.Value.ModelId;
+                    generateLettersTool.ModelUsed = modelUsed;
                     generateLettersTool.Progress  = new Progress<string>(msg =>
                         _ = hub.Clients.All.SendAsync(SessionHubEvents.RunStatus,
                             new { runId, step = "letter_gen", message = msg }));
@@ -128,7 +164,9 @@ public sealed class AuditController(
                         ragIndexes.Add(new AuditorCopilot.Infrastructure.Rag.SqliteVecIndex(rag.GlobalIndexPath, "global"));
 
                     var retriever = new AuditorCopilot.Core.Rag.HybridRetriever(ragEmbedder, ragIndexes, ragOptions);
-                    var searchTool = new AuditorCopilot.Core.Rag.SearchDocumentsTool(retriever, suspiciousDetector);
+                    // Phase 5 (D68): the masker is injected at this single egress choke-point; off by
+                    // default (NoOp), so behavior == Phase 4 unless Security:PiiMasking is enabled.
+                    var searchTool = new AuditorCopilot.Core.Rag.SearchDocumentsTool(retriever, suspiciousDetector, piiMasker);
                     perRunTools = perRunTools.Append(searchTool).ToList();
                 }
 
@@ -161,7 +199,7 @@ public sealed class AuditController(
                     runId,
                     req.Prompt,
                     schema,
-                    llmOptions.Value.ModelId,
+                    req.PresetId,
                     onStatus: async (step, msg, ct) =>
                         await hub.Clients.All.SendAsync(SessionHubEvents.RunStatus,
                             new { runId, step, message = msg }, ct),
@@ -178,7 +216,9 @@ public sealed class AuditController(
                     letterDate: letterDate,
                     balanceAsOfDate: balanceAsOfDate,
                     confirmationReplyEmail: confirmationReplyEmail,
-                    conversationHistory: conversationHistory);
+                    conversationHistory: conversationHistory,
+                    mode: mode,
+                    enabledSkillInstructions: skillSelection.InstructionsBlock);
 
                 // Log terminal
                 auditStore.Append(new AuditEntry
@@ -192,7 +232,10 @@ public sealed class AuditController(
                     PromptTokens = result.TotalUsage.PromptTokens,
                     CompletionTokens = result.TotalUsage.CompletionTokens,
                     EstCostUsd = result.TotalUsage.EstimatedCostUsd.ToString("F6"),
-                    ModelUsed = llmOptions.Value.ModelId,
+                    ModelUsed = modelUsed,
+                    RunMode = mode.ToWire(),
+                    SkillIds = skillSelection.SkillIdsJson,
+                    SkillHash = skillSelection.CombinedSkillHash,
                 });
 
                 if (result.Status == RunStatus.ProposalsReady && result.Proposals != null)
@@ -211,7 +254,10 @@ public sealed class AuditController(
                             NewValue = p.NewValue,
                             Reasoning = p.Reasoning,
                             CitationsJson = JsonSerializer.Serialize(p.Citations),
-                            ModelUsed = llmOptions.Value.ModelId,
+                            ModelUsed = modelUsed,
+                    RunMode = mode.ToWire(),
+                    SkillIds = skillSelection.SkillIdsJson,
+                    SkillHash = skillSelection.CombinedSkillHash,
                         });
                     }
 
@@ -259,7 +305,10 @@ public sealed class AuditController(
                         Reasoning = ans.AnswerText,
                         CitationsJson = JsonSerializer.Serialize(ans.Citations),
                         Status = "AnswerReady",
-                        ModelUsed = llmOptions.Value.ModelId,
+                        ModelUsed = modelUsed,
+                    RunMode = mode.ToWire(),
+                    SkillIds = skillSelection.SkillIdsJson,
+                    SkillHash = skillSelection.CombinedSkillHash,
                     });
 
                     await hub.Clients.All.SendAsync(SessionHubEvents.AnswerReady, new
@@ -311,7 +360,9 @@ public sealed class AuditController(
             }
         }, CancellationToken.None);
 
-        return Accepted(new { run_id = runId });
+        // Phase 5 (D69): surface the queue position so the add-in shows "queued (position N)" instead of
+        // a hard reject; position 0 (= started) flips to running.
+        return Accepted(new { run_id = runId, queued = !acq.Started, position = acq.Position });
     }
 
     [HttpPost("commit")]
@@ -359,6 +410,16 @@ public sealed class ChatRequest
     /// The server is otherwise stateless; this is the only conversation context it receives.
     /// </summary>
     public List<ChatTurn>? History { get; set; }
+
+    // ── Phase 5 (§4.10) — all optional; defaults preserve current behavior ──
+    /// <summary>The chosen model preset id; null/unknown → the default preset (D60).</summary>
+    public string? PresetId { get; set; }
+
+    /// <summary>"agent" | "chat"; null → agent (D62 default).</summary>
+    public string? Mode { get; set; }
+
+    /// <summary>Enabled skill ids (UI toggles); unknown ids are dropped (D64).</summary>
+    public List<string>? EnabledSkillIds { get; set; }
 }
 
 /// <summary>One prior conversation turn. <see cref="Role"/> is "user" or "assistant".</summary>

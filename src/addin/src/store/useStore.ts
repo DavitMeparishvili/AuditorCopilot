@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Answer, CardStatus, IndexStatus, Proposal, SourceFile, TieOutResult, TokenUsage } from '../types';
+import type { Answer, CardStatus, IndexStatus, KeyStatus, ModelPreset, Proposal, RunMode, SkillMeta, SourceFile, TieOutResult, TokenUsage } from '../types';
 
 export interface StatusMessage {
   id: string;
@@ -24,6 +24,14 @@ interface AppState {
   bulkProgress: { done: number; total: number } | null;
   // Phase 4
   answer: Answer | null;
+  // Phase 5
+  presets: ModelPreset[];
+  selectedPresetId: string | null;
+  mode: RunMode;
+  skills: SkillMeta[];
+  enabledSkillIds: string[];
+  keyStatus: KeyStatus[];
+  queuePosition: number | null; // >0 = queued at that position; 0/null = running/idle
 
   setBackendReachable: (v: boolean) => void;
   setLlmOnline: (v: boolean) => void;
@@ -43,6 +51,14 @@ interface AppState {
   // Phase 4
   setAnswer: (answer: Answer | null) => void;
   setIndexStatus: (fileId: string, status: IndexStatus) => void;
+  // Phase 5
+  setPresets: (presets: ModelPreset[], defaultPresetId: string) => void;
+  setSelectedPresetId: (id: string) => void;
+  setMode: (mode: RunMode) => void;
+  setSkills: (skills: SkillMeta[]) => void;
+  toggleSkill: (id: string) => void;
+  setKeyStatus: (status: KeyStatus[]) => void;
+  setQueuePosition: (position: number | null) => void;
   resetRun: () => void;
 }
 
@@ -63,6 +79,13 @@ export const useStore = create<AppState>((set) => ({
   tieOut: null,
   bulkProgress: null,
   answer: null,
+  presets: [],
+  selectedPresetId: null,
+  mode: 'agent',
+  skills: [],
+  enabledSkillIds: [],
+  keyStatus: [],
+  queuePosition: null,
 
   setBackendReachable: (v) => set({ backendReachable: v }),
   setLlmOnline: (v) => set({ llmOnline: v }),
@@ -96,5 +119,30 @@ export const useStore = create<AppState>((set) => ({
     set((s) => ({
       sourceFiles: s.sourceFiles.map((f) => (f.id === fileId ? { ...f, indexStatus: status } : f)),
     })),
-  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null, tieOut: null, bulkProgress: null, answer: null }),
+  setPresets: (presets, defaultPresetId) =>
+    set((s) => ({
+      presets,
+      // Keep the user's pick if it still exists; otherwise default.
+      selectedPresetId:
+        s.selectedPresetId && presets.some((p) => p.id === s.selectedPresetId)
+          ? s.selectedPresetId
+          : defaultPresetId,
+    })),
+  setSelectedPresetId: (id) => set({ selectedPresetId: id }),
+  setMode: (mode) => set({ mode }),
+  setSkills: (skills) =>
+    set((s) => ({
+      skills,
+      // Drop enabled ids that no longer exist (e.g. a skill was deleted).
+      enabledSkillIds: s.enabledSkillIds.filter((id) => skills.some((sk) => sk.id === id)),
+    })),
+  toggleSkill: (id) =>
+    set((s) => ({
+      enabledSkillIds: s.enabledSkillIds.includes(id)
+        ? s.enabledSkillIds.filter((x) => x !== id)
+        : [...s.enabledSkillIds, id],
+    })),
+  setKeyStatus: (status) => set({ keyStatus: status }),
+  setQueuePosition: (position) => set({ queuePosition: position }),
+  resetRun: () => set({ narration: '', proposals: [], cardStatuses: {}, lastError: null, tokenUsage: null, tieOut: null, bulkProgress: null, answer: null, queuePosition: null }),
 }));

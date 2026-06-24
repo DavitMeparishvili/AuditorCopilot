@@ -1,0 +1,7 @@
+Payroll extract — confidential.
+
+Employee Jane Doe (SSN 123-45-6789) was paid a gross amount of 4,750.00 for the period.
+Contact her at jane.doe@example.com or by phone at +1 (415) 555-0123 for any clarification.
+Settlement was wired to IBAN GB82WEST12345698765432 on the value date.
+
+Note: clause 4.2 of the policy caps the bonus at 12.5% of base salary; the figure 950.00 is net.

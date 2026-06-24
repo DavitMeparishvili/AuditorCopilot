@@ -10,6 +10,8 @@ using AuditorCopilot.Core.Models;
 using AuditorCopilot.Core.Normalization;
 using AuditorCopilot.Core.Rag;
 using AuditorCopilot.Core.Reconciliation;
+using AuditorCopilot.Core.Security;
+using AuditorCopilot.Core.Skills;
 using AuditorCopilot.Core.Tools;
 using AuditorCopilot.Infrastructure.Audit;
 using AuditorCopilot.Infrastructure.Files;
@@ -17,6 +19,9 @@ using AuditorCopilot.Infrastructure.DuckDb;
 using AuditorCopilot.Infrastructure.Letters;
 using AuditorCopilot.Infrastructure.Llm;
 using AuditorCopilot.Infrastructure.Rag;
+using AuditorCopilot.Infrastructure.Security;
+using AuditorCopilot.Infrastructure.Skills;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
 
 const int Port = 47810;
@@ -40,7 +45,33 @@ builder.WebHost.ConfigureKestrel((ctx, k) =>
 });
 
 // Configuration
-builder.Services.AddOptions<LlmOptions>().Bind(builder.Configuration.GetSection("Llm")).ValidateOnStart();
+// Phase 5 (§4.12, D60): presets + validation. Back-compat synthesizes one preset from the legacy
+// Llm:Provider/ModelId when none are configured, so existing single-provider deployments work unchanged.
+builder.Services.AddOptions<LlmOptions>()
+    .Bind(builder.Configuration.GetSection("Llm"))
+    .PostConfigure(o => o.EnsureBackCompatPresets())
+    .Validate(o => o.Presets.Count > 0, "Llm:Presets must not be empty after back-compat synthesis")
+    .Validate(o => o.Presets.All(p =>
+            !string.IsNullOrWhiteSpace(p.Id) && !string.IsNullOrWhiteSpace(p.Provider) && !string.IsNullOrWhiteSpace(p.ModelId)),
+        "every Llm:Preset must have a non-empty id, provider and modelId")
+    .Validate(o => o.Presets.Select(p => p.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() == o.Presets.Count,
+        "Llm:Presets contains duplicate preset ids")
+    .Validate(o => o.Presets.Any(p => string.Equals(p.Id, o.DefaultPresetId, StringComparison.OrdinalIgnoreCase)),
+        "Llm:DefaultPresetId must match a configured preset id")
+    .Validate(o => o.HealthProbeSeconds >= 0, "Llm:HealthProbeSeconds must be >= 0")
+    .ValidateOnStart();
+
+// Phase 5 (§4.12): skills + PII masking.
+builder.Services.AddOptions<SkillsOptions>()
+    .Bind(builder.Configuration.GetSection("Skills"))
+    .Validate(o => string.IsNullOrWhiteSpace(o.GlobalDir)
+            || Directory.Exists(Environment.ExpandEnvironmentVariables(o.GlobalDir)),
+        "Skills:GlobalDir is set but the directory does not exist")
+    .Validate(o => o.WatchDebounceMs >= 0, "Skills:WatchDebounceMs must be >= 0")
+    .ValidateOnStart();
+builder.Services.AddOptions<PiiMaskingOptions>()
+    .Bind(builder.Configuration.GetSection("Security:PiiMasking"))
+    .ValidateOnStart();
 builder.Services.AddOptions<DuckOptions>().Bind(builder.Configuration.GetSection("Duck")).ValidateOnStart();
 builder.Services.AddOptions<AuditOptions>().Bind(builder.Configuration.GetSection("Audit")).ValidateOnStart();
 builder.Services.AddOptions<AgentOptions>().Bind(builder.Configuration.GetSection("Agent")).ValidateOnStart();
@@ -166,36 +197,63 @@ builder.Services.AddSingleton<EngagementFileInspector>(sp =>
         sp.GetRequiredService<ILogger<EngagementFileInspector>>());
 });
 
-// LLM gateway — provider selected by Llm:Provider (anthropic | gemini)
-var llmProvider = (builder.Configuration["Llm:Provider"] ?? "anthropic").Trim().ToLowerInvariant();
-if (llmProvider == "gemini")
-{
-    // Gemini via Google's native generateContent REST API.
-    // Key resolution order: AUDITORCOPILOT_GEMINI_APIKEY → AUDITORCOPILOT_LLM_APIKEY.
-    builder.Services.AddSingleton<ILlmGateway>(sp =>
+// ── Phase 5: gateway resolver + BYO-key custody + PII masking + skills + offline probe ──
+
+// Secret store for BYO-key custody (D67): OS credential store (DPAPI/Keychain), file fallback on CI.
+builder.Services.AddSingleton<ISecretStore>(sp =>
+    SecretStoreFactory.Create(sp.GetService<ILoggerFactory>()));
+
+// Per-provider gateway factories (D61): each is built lazily by the resolver, only when a preset
+// references it AND its key resolves (order: credential store → env → config). A missing key throws a
+// clear ConfigurationException naming the missing credential — surfaced to the UI, not a 500.
+builder.Services.AddSingleton<ILlmGatewayProviderFactory>(sp =>
+    new LlmGatewayProviderFactory("anthropic", () =>
     {
-        var apiKey = builder.Configuration["AUDITORCOPILOT_GEMINI_APIKEY"]
-            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_GEMINI_APIKEY")
-            ?? builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"]
-            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_LLM_APIKEY")
-            ?? throw new InvalidOperationException("AUDITORCOPILOT_GEMINI_APIKEY is not set. Use user-secrets or env var.");
-        return new GeminiLlmGateway(
-            apiKey,
+        var key = SecretStoreFactory.ResolveKey(
+            sp.GetRequiredService<ISecretStore>(), "anthropic",
+            ["AUDITORCOPILOT_LLM_APIKEY"],
+            builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"])
+            ?? throw new ConfigurationException(
+                "No Anthropic API key configured. Set it via Settings → API key, or AUDITORCOPILOT_LLM_APIKEY.");
+        var client = new AnthropicClient(new Anthropic.Core.ClientOptions { ApiKey = key });
+        return new AnthropicLlmGateway(client,
+            sp.GetRequiredService<IOptions<LlmOptions>>(),
+            sp.GetRequiredService<ILogger<AnthropicLlmGateway>>());
+    }));
+builder.Services.AddSingleton<ILlmGatewayProviderFactory>(sp =>
+    new LlmGatewayProviderFactory("gemini", () =>
+    {
+        var key = SecretStoreFactory.ResolveKey(
+            sp.GetRequiredService<ISecretStore>(), "gemini",
+            ["AUDITORCOPILOT_GEMINI_APIKEY", "AUDITORCOPILOT_LLM_APIKEY"],
+            builder.Configuration["AUDITORCOPILOT_GEMINI_APIKEY"] ?? builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"])
+            ?? throw new ConfigurationException(
+                "No Gemini API key configured. Set it via Settings → API key, or AUDITORCOPILOT_GEMINI_APIKEY.");
+        return new GeminiLlmGateway(key,
             sp.GetRequiredService<IOptions<LlmOptions>>(),
             sp.GetRequiredService<ILogger<GeminiLlmGateway>>());
-    });
-}
+    }));
+builder.Services.AddSingleton<ILlmGatewayResolver, LlmGatewayResolver>();
+
+// Optional pre-egress PII masker (D68): off by default → the NoOp pass-through is injected.
+if (builder.Configuration.GetValue<bool>("Security:PiiMasking:Enabled"))
+    builder.Services.AddSingleton<IPiiMasker, RegexPiiMasker>();
 else
+    builder.Services.AddSingleton<IPiiMasker, NoOpPiiMasker>();
+
+// Skill registry (D63): scans the firm-global dir + the engagement's skills/ dir, watches for changes.
+builder.Services.AddSingleton<ISkillRegistry>(sp =>
 {
-    builder.Services.AddSingleton<IAnthropicClient>(sp =>
-    {
-        var apiKey = builder.Configuration["AUDITORCOPILOT_LLM_APIKEY"]
-            ?? Environment.GetEnvironmentVariable("AUDITORCOPILOT_LLM_APIKEY")
-            ?? throw new InvalidOperationException("AUDITORCOPILOT_LLM_APIKEY is not set. Use user-secrets or env var.");
-        return new AnthropicClient(new Anthropic.Core.ClientOptions { ApiKey = apiKey });
-    });
-    builder.Services.AddSingleton<ILlmGateway, AnthropicLlmGateway>();
-}
+    var skillOpts = sp.GetRequiredService<IOptions<SkillsOptions>>().Value;
+    var engRoot = sp.GetRequiredService<IOptions<EngagementOptions>>().Value.RootPath;
+    var engagementSkills = string.IsNullOrWhiteSpace(engRoot) ? null : Path.Combine(engRoot, "skills");
+    return new SkillRegistry(skillOpts.GlobalDir, engagementSkills, skillOpts.WatchDebounceMs,
+        sp.GetRequiredService<ILogger<SkillRegistry>>());
+});
+
+// Proactive offline health probe (D6A): singleton + hosted so the controller can read the latest state.
+builder.Services.AddSingleton<LlmHealthService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<LlmHealthService>());
 
 // Agent
 // Note: ExecuteLedgerQueryTool is NOT registered in DI — it is created per-run in
@@ -219,7 +277,16 @@ if (!chainOk)
     app.Logger.LogCritical("AUDIT CHAIN IS BROKEN — review audit.db before continuing");
 
 // Phase 2: apply versioned schema migrations (source_files, …) after chain verification (T-202).
+// Phase 5: migration v4 adds the audit skill/mode columns (D66).
 app.Services.GetRequiredService<MigrationRunner>().Apply();
+
+// Phase 5 (D69): forward run-lock queue position changes to clients as queueStatus events.
+{
+    var runLock = app.Services.GetRequiredService<RunLockService>();
+    var hubCtx = app.Services.GetRequiredService<IHubContext<SessionHub>>();
+    runLock.QueuePositionChanged += (rid, pos) =>
+        _ = hubCtx.Clients.All.SendAsync(SessionHubEvents.QueueStatus, new { runId = rid, position = pos });
+}
 
 // Middleware pipeline
 app.UseMiddleware<SecurityMiddleware>();

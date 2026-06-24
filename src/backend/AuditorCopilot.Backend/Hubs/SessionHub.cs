@@ -28,4 +28,8 @@ public static class SessionHubEvents
     // Phase 4 (§4.9)
     public const string IndexingStatus = "indexingStatus";
     public const string AnswerReady = "answerReady";
+
+    // Phase 5 (§4.10)
+    public const string LlmStatus = "llmStatus";     // { online } on a probe transition (D6A)
+    public const string QueueStatus = "queueStatus"; // { runId, position } on enqueue/drain (D69)
 }

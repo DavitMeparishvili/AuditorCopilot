@@ -45,6 +45,9 @@ public sealed class AuditStore : IDisposable
               prompt_tokens      INTEGER,
               completion_tokens  INTEGER,
               est_cost_usd       TEXT,
+              skill_ids          TEXT,
+              skill_hash         TEXT,
+              run_mode           TEXT,
               prev_hash          TEXT NOT NULL,
               hash               TEXT NOT NULL
             );
@@ -75,12 +78,12 @@ public sealed class AuditStore : IDisposable
                   (ts_utc, user_id, run_id, entry_type, proposal_id, action, target_json,
                    old_value, new_value, reasoning, citations_json, sql_executed, model_used,
                    system_prompt_hash, tool_calls_json, status, prompt_tokens, completion_tokens,
-                   est_cost_usd, prev_hash, hash)
+                   est_cost_usd, skill_ids, skill_hash, run_mode, prev_hash, hash)
                 VALUES
                   (@ts, @uid, @rid, @et, @pid, @act, @tj,
                    @ov, @nv, @re, @cj, @sql, @mod,
                    @sph, @tcj, @st, @pt, @ct,
-                   @ec, @ph, @h)
+                   @ec, @sids, @shash, @rmode, @ph, @h)
                 RETURNING seq;
                 """;
 
@@ -103,6 +106,9 @@ public sealed class AuditStore : IDisposable
             AddParam(cmd, "@pt", (object?)entry.PromptTokens ?? (object)DBNull.Value);
             AddParam(cmd, "@ct", (object?)entry.CompletionTokens ?? (object)DBNull.Value);
             AddParam(cmd, "@ec", (object?)entry.EstCostUsd ?? DBNull.Value);
+            AddParam(cmd, "@sids", (object?)entry.SkillIds ?? DBNull.Value);
+            AddParam(cmd, "@shash", (object?)entry.SkillHash ?? DBNull.Value);
+            AddParam(cmd, "@rmode", (object?)entry.RunMode ?? DBNull.Value);
             AddParam(cmd, "@ph", entry.PrevHash);
             AddParam(cmd, "@h", entry.Hash);
 
@@ -221,6 +227,12 @@ public sealed class AuditStore : IDisposable
             ["status"] = entry.Status,
         };
 
+        // Phase 5 (D66, §4.4): append skill_hash + run_mode ONLY when non-null. Pre-Phase-5 rows
+        // (both null) serialize byte-identically to before, so VerifyChain() stays green across the
+        // v4 upgrade. skill_ids is stored but NOT hashed (it is implied by skill_hash).
+        if (entry.SkillHash is not null) payload["skill_hash"] = entry.SkillHash;
+        if (entry.RunMode is not null) payload["run_mode"] = entry.RunMode;
+
         // D11: UTF-8, keys sorted ordinal, no whitespace
         var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
         {
@@ -246,9 +258,20 @@ public sealed class AuditStore : IDisposable
         NewValue = r.IsDBNull(r.GetOrdinal("new_value")) ? null : r.GetString(r.GetOrdinal("new_value")),
         Reasoning = r.IsDBNull(r.GetOrdinal("reasoning")) ? null : r.GetString(r.GetOrdinal("reasoning")),
         Status = r.IsDBNull(r.GetOrdinal("status")) ? null : r.GetString(r.GetOrdinal("status")),
+        SkillIds = HasColumn(r, "skill_ids") && !r.IsDBNull(r.GetOrdinal("skill_ids")) ? r.GetString(r.GetOrdinal("skill_ids")) : null,
+        SkillHash = HasColumn(r, "skill_hash") && !r.IsDBNull(r.GetOrdinal("skill_hash")) ? r.GetString(r.GetOrdinal("skill_hash")) : null,
+        RunMode = HasColumn(r, "run_mode") && !r.IsDBNull(r.GetOrdinal("run_mode")) ? r.GetString(r.GetOrdinal("run_mode")) : null,
         PrevHash = r.GetString(r.GetOrdinal("prev_hash")),
         Hash = r.GetString(r.GetOrdinal("hash")),
     };
+
+    static bool HasColumn(SqliteDataReader r, string name)
+    {
+        for (var i = 0; i < r.FieldCount; i++)
+            if (string.Equals(r.GetName(i), name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
 
     static void AddParam(SqliteCommand cmd, string name, object? value) =>
         cmd.Parameters.AddWithValue(name, value);

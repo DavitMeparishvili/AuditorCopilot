@@ -16,6 +16,12 @@ public sealed class LlmTransientException(string message, int? retryAfterSeconds
 
 public class SqlGuardException(string message) : Exception(message);
 
+/// <summary>
+/// A configuration/setup error surfaced to the UI as actionable (not a 500). Phase 5: thrown by the
+/// gateway resolver when a selected preset's provider has no resolvable key (§4.1/§4.6).
+/// </summary>
+public sealed class ConfigurationException(string message) : Exception(message);
+
 public class ProposalValidationException(IReadOnlyList<ProposalValidationError> errors)
     : Exception($"Proposal validation failed: {errors.Count} error(s)")
 {

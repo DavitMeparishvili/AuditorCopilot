@@ -76,6 +76,14 @@ public sealed class MigrationRunner(IOptions<AuditOptions> options, ILogger<Migr
             CREATE INDEX IF NOT EXISTS ix_embedding_jobs_file   ON embedding_jobs(file_id);
             CREATE INDEX IF NOT EXISTS ix_embedding_jobs_status ON embedding_jobs(status);
             """),
+        // Phase 5 (D66, §4.4): skill/mode provenance columns. All nullable; pre-Phase-5 rows
+        // carry NULL → their hashed payload is byte-identical to before (the non-null-append rule in
+        // AuditStore.ComputeHash), so an existing v3 audit.db still VerifyChain()s after upgrade.
+        (4, """
+            ALTER TABLE audit_log ADD COLUMN skill_ids  TEXT;
+            ALTER TABLE audit_log ADD COLUMN skill_hash TEXT;
+            ALTER TABLE audit_log ADD COLUMN run_mode   TEXT;
+            """),
     ];
 
     public void Apply()
@@ -107,11 +115,24 @@ public sealed class MigrationRunner(IOptions<AuditOptions> options, ILogger<Migr
             if (applied.Contains(version)) continue;
 
             using var tx = conn.BeginTransaction();
-            using (var cmd = conn.CreateCommand())
+            try
             {
+                using var cmd = conn.CreateCommand();
                 cmd.Transaction = tx;
                 cmd.CommandText = sql;
                 cmd.ExecuteNonQuery();
+            }
+            catch (SqliteException ex) when (
+                ex.Message.Contains("duplicate column name", StringComparison.OrdinalIgnoreCase) ||
+                ex.Message.Contains("no such table", StringComparison.OrdinalIgnoreCase))
+            {
+                // Idempotency for ADD COLUMN migrations against an externally-owned table (audit_log is
+                // created by AuditStore.Initialize, which carries the Phase 5 columns on a fresh DB):
+                //  - "duplicate column name": the store already added the columns → ALTER is a no-op.
+                //  - "no such table": the store hasn't created audit_log yet (e.g. a migration-only test);
+                //    it will be created WITH the columns. Either way the schema converges; record applied.
+                logger.LogInformation(
+                    "Migration v{Version}: ALTER skipped ({Reason}) — schema already converges", version, ex.Message);
             }
             using (var cmd = conn.CreateCommand())
             {

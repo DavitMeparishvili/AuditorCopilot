@@ -13,11 +13,17 @@ import * as client from '../api/client';
 const mockGetBootstrap = client.getBootstrap as jest.MockedFunction<typeof client.getBootstrap>;
 const mockGetHealth = client.getHealth as jest.MockedFunction<typeof client.getHealth>;
 const mockListFiles = client.listFiles as jest.MockedFunction<typeof client.listFiles>;
+const mockGetModels = client.getModels as jest.MockedFunction<typeof client.getModels>;
+const mockGetSkills = client.getSkills as jest.MockedFunction<typeof client.getSkills>;
+const mockGetKeyStatus = client.getLlmKeyStatus as jest.MockedFunction<typeof client.getLlmKeyStatus>;
 
 beforeEach(() => {
   jest.clearAllMocks();
   mockGetHealth.mockResolvedValue({ status: 'ok', llm: 'online', auditChain: 'verified', version: '1.0' });
   mockListFiles.mockResolvedValue([]);
+  mockGetModels.mockResolvedValue({ presets: [], defaultPresetId: '' });
+  mockGetSkills.mockResolvedValue([]);
+  mockGetKeyStatus.mockResolvedValue([]);
 });
 
 describe('App — bootstrap missing', () => {

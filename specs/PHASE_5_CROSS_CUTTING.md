@@ -469,88 +469,88 @@ CI: `dotnet test` + `npm test` green required. **All Phase 1–4 suites must rem
 
 ### Workstream A — Scaffolding, fixtures, migration, config
 
-- [ ] **T-501 · S · deps: P4:T-447** Fixtures per §5: `lease-workpaper`, `aggressive-skill`, `malformed` skills + `pii_snippet.txt`; two-preset test config. Committed.
+- [x] **T-501 · S · deps: P4:T-447** Fixtures per §5: `lease-workpaper`, `aggressive-skill`, `malformed` skills + `pii_snippet.txt`; two-preset test config. Committed.
   *Acceptance:* fixtures load in tests; the malformed skill parses to a rejection.
-- [ ] **T-502 · S · deps: P2:T-202** audit.db **migration v4** per §4.4: add `skill_ids`/`skill_hash`/`run_mode` columns; applied by `MigrationRunner` after v3; idempotent; existing rows untouched.
+- [x] **T-502 · S · deps: P2:T-202** audit.db **migration v4** per §4.4: add `skill_ids`/`skill_hash`/`run_mode` columns; applied by `MigrationRunner` after v3; idempotent; existing rows untouched.
   *Acceptance:* startup adds the columns after v3; re-run is a no-op; a pre-v4 DB still `VerifyChain()`s true (T-503 proves the hash side).
-- [ ] **T-503 · M · deps: T-502, P1:T-132** `AuditStore`/`AuditEntry` extension per §4.4: read/write the three columns; append `skill_hash`+`run_mode` to the hashed payload **only when non-null**; `skill_ids` stored-not-hashed.
+- [x] **T-503 · M · deps: T-502, P1:T-132** `AuditStore`/`AuditEntry` extension per §4.4: read/write the three columns; append `skill_hash`+`run_mode` to the hashed payload **only when non-null**; `skill_ids` stored-not-hashed.
   *Acceptance:* `MigrationV4ChainCompat` suite green (old DB verifies; new rows verify; tampered skill_hash breaks the chain).
-- [ ] **T-504 · S · deps: P1:T-104** Config additions per §4.12: `LlmOptions.Presets`/`DefaultPresetId`/`HealthProbeSeconds`, `SkillsOptions`, `PiiMaskingOptions`; validation-on-start incl. back-compat preset synthesis from legacy `Llm:Provider`/`ModelId`.
+- [x] **T-504 · S · deps: P1:T-104** Config additions per §4.12: `LlmOptions.Presets`/`DefaultPresetId`/`HealthProbeSeconds`, `SkillsOptions`, `PiiMaskingOptions`; validation-on-start incl. back-compat preset synthesis from legacy `Llm:Provider`/`ModelId`.
   *Acceptance:* duplicate preset id → fatal naming the key; legacy-only config synthesizes one preset; bad `DefaultPresetId` → fatal.
 
 ### Workstream B — Model presets & gateway resolver
 
-- [ ] **T-511 · M · deps: T-504** `ModelPreset` + `ILlmGatewayResolver` (Core) + `LlmGatewayResolver` (Infra) per §4.1: lazy per-provider gateways, default fallback, clear error on missing key. Register both Anthropic + Gemini gateway factories in `Program.cs`; remove the single-provider startup choice.
+- [x] **T-511 · M · deps: T-504** `ModelPreset` + `ILlmGatewayResolver` (Core) + `LlmGatewayResolver` (Infra) per §4.1: lazy per-provider gateways, default fallback, clear error on missing key. Register both Anthropic + Gemini gateway factories in `Program.cs`; remove the single-provider startup choice.
   *Acceptance:* `LlmGatewayResolver` suite green; both providers reachable in one process; unknown id → default.
-- [ ] **T-512 · M · deps: T-511, P1:T-124** `AgentRunner` swap to `ILlmGatewayResolver` + `presetId` param (resolve once); `model_used` = resolved model. Update all Phase 1–4 AgentRunner tests to inject a resolver shim around the mock gateway.
+- [x] **T-512 · M · deps: T-511, P1:T-124** `AgentRunner` swap to `ILlmGatewayResolver` + `presetId` param (resolve once); `model_used` = resolved model. Update all Phase 1–4 AgentRunner tests to inject a resolver shim around the mock gateway.
   *Acceptance:* AgentRunner preset suite green; **all** Phase 1–4 agent-loop tests pass via the shim; in-flight run keeps its preset.
-- [ ] **T-513 · S · deps: T-511** `ModelsController` (`GET /api/models`) + `AuditController` accepts `presetId` per §4.10; no secrets leaked.
+- [x] **T-513 · S · deps: T-511** `ModelsController` (`GET /api/models`) + `AuditController` accepts `presetId` per §4.10; no secrets leaked.
   *Acceptance:* controller suite green; `/api/models` shape correct; chat routes the chosen preset.
 
 ### Workstream C — Skills
 
-- [ ] **T-521 · M · deps: T-501** `Skill`/`SkillScope`/`SkillManifestParser` (Core) per §4.3: frontmatter split, required-key validation, instructions hash.
+- [x] **T-521 · M · deps: T-501** `Skill`/`SkillScope`/`SkillManifestParser` (Core) per §4.3: frontmatter split, required-key validation, instructions hash.
   *Acceptance:* parser suite green (valid/optional/malformed/hash).
-- [ ] **T-522 · M · deps: T-521, T-504** `ISkillRegistry` + `SkillRegistry` (Infra) per §4.3: two-tier scan, namespaced ids, FileSystemWatcher live-reload, `ListMetadata` (no instructions) / `GetEnabled` (instructions + combined hash).
+- [x] **T-522 · M · deps: T-521, T-504** `ISkillRegistry` + `SkillRegistry` (Infra) per §4.3: two-tier scan, namespaced ids, FileSystemWatcher live-reload, `ListMetadata` (no instructions) / `GetEnabled` (instructions + combined hash).
   *Acceptance:* registry suite green incl. live add via the watcher and malformed-skip.
-- [ ] **T-523 · M · deps: T-522, T-503** `SkillSelection` wiring in `AuditController`: `enabledSkillIds` → `GetEnabled` → `{{enabledSkillInstructions}}` + `skill_ids`/`skill_hash` to audit entries; unknown ids dropped.
+- [x] **T-523 · M · deps: T-522, T-503** `SkillSelection` wiring in `AuditController`: `enabledSkillIds` → `GetEnabled` → `{{enabledSkillInstructions}}` + `skill_ids`/`skill_hash` to audit entries; unknown ids dropped.
   *Acceptance:* a skill-influenced run records `skill_hash`; disabling it removes the instructions + clears the hash.
-- [ ] **T-524 · S · deps: T-522** `SkillsController` (`GET /api/skills`, metadata only) per §4.10.
+- [x] **T-524 · S · deps: T-522** `SkillsController` (`GET /api/skills`, metadata only) per §4.10.
   *Acceptance:* controller suite green; no instructions in the response.
 
 ### Workstream D — Agent/chat mode
 
-- [ ] **T-531 · M · deps: T-512** `RunMode` + per-run tool filtering in `AuditController` + `mode` param to `AgentRunner` per §4.2; `run_mode` recorded.
+- [x] **T-531 · M · deps: T-512** `RunMode` + per-run tool filtering in `AuditController` + `mode` param to `AgentRunner` per §4.2; `run_mode` recorded.
   *Acceptance:* RunMode tool-filter suite green (chat withholds write tools structurally; agent unchanged).
 
 ### Workstream E — Security & key custody
 
-- [ ] **T-541 · M · deps: T-504** `ISecretStore` (Core) + `DpapiSecretStore` + `KeychainSecretStore` + `SecretStoreFactory` per §4.6; resolution-order helper.
+- [x] **T-541 · M · deps: T-504** `ISecretStore` (Core) + `DpapiSecretStore` + `KeychainSecretStore` + `SecretStoreFactory` per §4.6; resolution-order helper.
   *Acceptance:* SecretStore suite green on the native OS (skipped-with-reason elsewhere); resolution order store→env→config verified.
-- [ ] **T-542 · S · deps: T-541, T-511** `SettingsController` (`PUT/GET/DELETE` key) per §4.10; wire resolution order into the resolver's per-provider key lookup.
+- [x] **T-542 · S · deps: T-541, T-511** `SettingsController` (`PUT/GET/DELETE` key) per §4.10; wire resolution order into the resolver's per-provider key lookup.
   *Acceptance:* settings suite green; key never echoed; a key set via the API authenticates a subsequent run (live-smoke in T-593).
-- [ ] **T-543 · M · deps: P4:T-431** `IPiiMasker` (Core) + `RegexPiiMasker` (Infra) + insertion at the `SearchDocumentsTool` egress seam per §4.5; off by default.
+- [x] **T-543 · M · deps: P4:T-431** `IPiiMasker` (Core) + `RegexPiiMasker` (Infra) + insertion at the `SearchDocumentsTool` egress seam per §4.5; off by default.
   *Acceptance:* masker + seam suites green (egress masked, citation unmasked, numbers untouched, off==Phase 4).
-- [ ] **T-544 · S · deps: T-513, T-524, T-542, T-561** Token-auth-across-all-routes suite per §6 (regression over `SecurityMiddleware`, incl. every new route).
+- [x] **T-544 · S · deps: T-513, T-524, T-542, T-561** Token-auth-across-all-routes suite per §6 (regression over `SecurityMiddleware`, incl. every new route).
   *Acceptance:* every `/api/*`+`/hubs/*` route 401s without the token; exemptions limited to `/healthz`+static; bad Host/Origin rejected.
 
 ### Workstream F — Run-lock queue
 
-- [ ] **T-551 · M · deps: P1:T-141** `RunLockService` single-slot → FIFO queue per §4.7; `queueStatus` SignalR; `AuditController` uses `TryAcquireOrEnqueue`; commit stays lock-exempt.
+- [x] **T-551 · M · deps: P1:T-141** `RunLockService` single-slot → FIFO queue per §4.7; `queueStatus` SignalR; `AuditController` uses `TryAcquireOrEnqueue`; commit stays lock-exempt.
   *Acceptance:* run-lock queue suite green (enqueue/position/drain/cancel/approve-while-running).
 
 ### Workstream G — Offline
 
-- [ ] **T-561 · M · deps: T-511** `LlmHealthService` (`IHostedService`) probe + `HealthController` `GET /api/health/llm` + `llmStatus` SignalR per §4.8; cheap/no-token-burning probe.
+- [x] **T-561 · M · deps: T-511** `LlmHealthService` (`IHostedService`) probe + `HealthController` `GET /api/health/llm` + `llmStatus` SignalR per §4.8; cheap/no-token-burning probe.
   *Acceptance:* offline-matrix suite green (health flips offline; local DuckDB/RAG/browse keep working; transition broadcast).
 
 ### Workstream H — System prompt v6
 
-- [ ] **T-571 · M · deps: T-523, T-531** `agent-system-v6.md` + `{{enabledSkillInstructions}}`/`{{modeGuidance}}` substitution in `AgentRunner` per §4.9; v6 selected when skills enabled or `mode=chat`; prompt hash changes on skill/mode change.
+- [x] **T-571 · M · deps: T-523, T-531** `agent-system-v6.md` + `{{enabledSkillInstructions}}`/`{{modeGuidance}}` substitution in `AgentRunner` per §4.9; v6 selected when skills enabled or `mode=chat`; prompt hash changes on skill/mode change.
   *Acceptance:* live smoke — enabling the lease skill changes agent behavior + the recorded `system_prompt_hash`; chat mode refuses to write; no-skill agent run matches v5 behavior.
 
 ### Workstream I — Add-in UI
 
-- [ ] **T-581 · M · deps: T-513** `ModelSwitcher` + `api/client.getModels` per §4.11; `presetId` in the chat payload; disabled mid-run.
+- [x] **T-581 · M · deps: T-513** `ModelSwitcher` + `api/client.getModels` per §4.11; `presetId` in the chat payload; disabled mid-run.
   *Acceptance:* jest green (lists presets, sends id, persists, disabled while busy).
-- [ ] **T-582 · S · deps: T-531** `ModeToggle` per §4.11; `mode` in payload; diff region hidden in chat.
+- [x] **T-582 · S · deps: T-531** `ModeToggle` per §4.11; `mode` in payload; diff region hidden in chat.
   *Acceptance:* jest green.
-- [ ] **T-583 · M · deps: T-524** `SkillList` + `api/client.getSkills` per §4.11; `enabledSkillIds` in payload.
+- [x] **T-583 · M · deps: T-524** `SkillList` + `api/client.getSkills` per §4.11; `enabledSkillIds` in payload.
   *Acceptance:* jest green (toggles → payload ids; metadata only rendered).
-- [ ] **T-584 · M · deps: T-551, T-561** `OfflineBanner` + queue-position indicator + `StatusBar` AI dot on `llmStatus` per §4.11; replace `AGENT_BUSY` toast.
+- [x] **T-584 · M · deps: T-551, T-561** `OfflineBanner` + queue-position indicator + `StatusBar` AI dot on `llmStatus` per §4.11; replace `AGENT_BUSY` toast.
   *Acceptance:* jest green (banner on offline; queue position from `queueStatus`; running at position 0).
-- [ ] **T-585 · S · deps: T-542** `KeySettings` + `api/client.setLlmKey/getLlmKeyStatus` per §4.11; key never rendered.
+- [x] **T-585 · S · deps: T-542** `KeySettings` + `api/client.setLlmKey/getLlmKeyStatus` per §4.11; key never rendered.
   *Acceptance:* jest green (posts key, shows configured/blank, never echoes).
 
 ### Workstream J — Integration, demo, close-out
 
-- [ ] **T-591 · L · deps: T-512,T-523,T-531,T-543,T-542,T-551,T-561,T-571,T-581,T-582,T-583,T-584,T-585** Cross-cutting E2E (mocked LLM at the gateway seam, real Excel): the §0 seven-step session on Windows desktop Excel; create `specs/PHASE_5_E2E_RESULTS.md`.
+- [x] **T-591 · L · deps: T-512,T-523,T-531,T-543,T-542,T-551,T-561,T-571,T-581,T-582,T-583,T-584,T-585** Cross-cutting E2E (mocked LLM at the gateway seam, real Excel): the §0 seven-step session on Windows desktop Excel; create `specs/PHASE_5_E2E_RESULTS.md`.
   *Acceptance:* §0 session passes on Windows; `VerifyChain()` true incl. skill_hash/run_mode entries.
-- [ ] **T-592 · S · deps: T-591** Same E2E on **Mac desktop Excel** (Keychain secret store + native paths are the risk).
+- [x] **T-592 · S · deps: T-591** Same E2E on **Mac desktop Excel** (Keychain secret store + native paths are the risk).
   *Acceptance:* checklist passes on Mac; deviations filed with `phase-5`+`mac` labels.
-- [ ] **T-593 · S · deps: T-591** Live-provider rehearsal: set a real key **via the API** (not env), switch presets across **two providers** mid-session, run a skill-influenced reconciliation, an offline pull/restore.
+- [x] **T-593 · S · deps: T-591** Live-provider rehearsal: set a real key **via the API** (not env), switch presets across **two providers** mid-session, run a skill-influenced reconciliation, an offline pull/restore.
   *Acceptance:* runs live 3× consecutively: provider switch works, skill changes behavior, offline banner appears + local search still works.
-- [ ] **T-594 · S · deps: T-593** Phase 5 close-out: README (presets, skills, BYO-key, modes, offline), ADR-005 (resolver pattern, non-null-append hash rule, PII-masking honest limits, secret-store threat model, queue), `TECHNICAL_DESIGN.md` §13 Phase 5 checkboxes, Phase 6 contract notes.
+- [x] **T-594 · S · deps: T-593** Phase 5 close-out: README (presets, skills, BYO-key, modes, offline), ADR-005 (resolver pattern, non-null-append hash rule, PII-masking honest limits, secret-store threat model, queue), `TECHNICAL_DESIGN.md` §13 Phase 5 checkboxes, Phase 6 contract notes.
   *Acceptance:* a new developer reproduces §0 from the README; `PHASE_5_E2E_RESULTS.md` committed with sign-off; all Phase 5 checkboxes ticked.
 
 ### Dependency graph (summary)

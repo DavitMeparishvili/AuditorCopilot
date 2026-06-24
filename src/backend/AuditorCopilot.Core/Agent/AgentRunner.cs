@@ -12,7 +12,7 @@ public delegate Task RunStatusCallback(string step, string message, Cancellation
 public delegate Task TokenStreamCallback(string delta, CancellationToken ct);
 
 public sealed class AgentRunner(
-    ILlmGateway gateway,
+    ILlmGatewayResolver gatewayResolver,
     IEnumerable<IToolHandler> tools,
     IProposalValidator proposalValidator,
     IOptions<AgentOptions> options,
@@ -30,6 +30,22 @@ public sealed class AgentRunner(
     // untrusted-content rule, two-tier/conflict rule, and mixed-query guidance. Used whenever the RAG
     // tools are registered.
     static readonly string RagPromptTemplate = LoadPrompt("agent-system-v5.md", Phase4PromptTemplate);
+    // Phase 5 prompt v6 (D6B): extends v5 with {{enabledSkillInstructions}} + {{modeGuidance}}
+    // placeholders. Used whenever skills are enabled or mode=chat; otherwise the v2–v5 ladder applies
+    // and the run degrades to prior behavior.
+    static readonly string Phase5PromptTemplate = LoadPrompt("agent-system-v6.md", RagPromptTemplate);
+
+    const string ChatModeGuidance =
+        "# Chat mode\n" +
+        "You are answering a question. Do NOT propose cell writes or generate documents (those tools are\n" +
+        "unavailable in this mode). Answer concisely; for document questions use search_documents then\n" +
+        "answer_question with citations, or reply in plain text if nothing supports an answer.";
+
+    const string AgentModeGuidance =
+        "# Agent mode\n" +
+        "You may run a multi-step plan and propose changes. Narrate each step briefly. Every cell change must\n" +
+        "go through emit_proposals (diff cards); every document via generate_confirmation_letters. Never write\n" +
+        "without a citation. Stop and ask in plain text if you hit an ambiguity that needs a human decision.";
 
     readonly AgentOptions _options = options.Value;
     readonly IReadOnlyDictionary<string, IToolHandler> _tools =
@@ -72,7 +88,7 @@ public sealed class AgentRunner(
         string runId,
         string userPrompt,
         SelectionSchema selectionSchema,
-        string modelId,
+        string? presetId,
         RunStatusCallback? onStatus,
         TokenStreamCallback? onToken,
         CancellationToken ct,
@@ -85,14 +101,46 @@ public sealed class AgentRunner(
         string? letterDate = null,
         string? balanceAsOfDate = null,
         string? confirmationReplyEmail = null,
-        IReadOnlyList<LlmMessage>? conversationHistory = null)
+        IReadOnlyList<LlmMessage>? conversationHistory = null,
+        RunMode mode = RunMode.Agent,
+        string? enabledSkillInstructions = null)
     {
+        // Phase 5 (D61): resolve the preset to a concrete gateway + model ONCE, at the top — so an
+        // in-flight run finishes on its starting preset even if the user switches mid-session. A missing
+        // provider key surfaces as a clear config failure, not a 500.
+        ResolvedGateway resolved;
+        try
+        {
+            resolved = gatewayResolver.Resolve(presetId);
+        }
+        catch (ConfigurationException ex)
+        {
+            logger.LogError(ex, "Preset resolution failed on run {RunId}", runId);
+            return new RunResult(runId, RunStatus.Failed, null, ex.Message,
+                TokenUsage.Zero, [], "");
+        }
+        var gateway = resolved.Gateway;
+        var modelId = resolved.ModelId;
+
         // Per-run tools (e.g. ExecuteLedgerQueryTool with the run's DuckDB connection) take
         // precedence over DI-injected tools; this allows the controller to wire the correct
         // connection without breaking the AgentRunner's testability via constructor injection.
+        // Phase 5 (D62): chat mode withholds ALL write/terminal-write tools structurally — emit_proposals
+        // and generate_confirmation_letters never reach the model's tool set (neither the defs nor
+        // dispatch), so chat cannot write a cell or generate a document. answer_question stays available
+        // in both modes (it is read-only).
+        var writeToolsWithheld = mode == RunMode.Chat;
+
         var effectiveTools = perRunTools is { Count: > 0 }
-            ? perRunTools.ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase)
+            ? perRunTools
+                .Where(t => !(writeToolsWithheld &&
+                    t.ToolName.Equals("generate_confirmation_letters", StringComparison.OrdinalIgnoreCase)))
+                .ToDictionary(t => t.ToolName, StringComparer.OrdinalIgnoreCase)
             : _tools;
+
+        // Phase 5 (D64): skills are active when a non-empty instruction block was supplied.
+        var skillsEnabled = !string.IsNullOrWhiteSpace(enabledSkillInstructions)
+            && !string.Equals(enabledSkillInstructions, "(no skills enabled)", StringComparison.Ordinal);
 
         // Phase 4: when search_documents is registered, the RAG path is active — select prompt v5 and
         // expose the terminal answer_question tool (D57/D58).
@@ -101,17 +149,24 @@ public sealed class AgentRunner(
         // Phase 2: when a registered-file summary is supplied, use the v2 prompt with the summary
         // substituted in, and hash the substituted text — so the prompt hash changes when the
         // registered files change (T-241 determinism check). Phase 1 uses the static prompt.
+        // Phase 5 (D6B): v6 is used whenever a Phase 5 feature is in play (skills enabled or chat mode).
+        // Otherwise the prior ladder + Phase 1 fallback apply unchanged, so existing behavior is preserved.
+        var usePhase5Prompt = mode == RunMode.Chat || skillsEnabled;
+
         string systemPromptText, systemPromptHash;
-        if (registeredFilesSummary is not null)
+        if (usePhase5Prompt || registeredFilesSummary is not null)
         {
+            // Phase 5: v6 (superset of v5) when skills/chat in play.
             // Phase 3.5: use v4 prompt when bindings are active (summary contains "binding-driven").
             // Phase 3: v3 prompt when generate_confirmation_letters tool is registered (no bindings).
             // Phase 2: v2 prompt for reconciliation-only runs.
             string template;
-            if (ragActive)
+            if (usePhase5Prompt)
+                template = Phase5PromptTemplate;
+            else if (ragActive)
                 template = RagPromptTemplate;
             else if (effectiveTools.ContainsKey("generate_confirmation_letters") &&
-                registeredFilesSummary.Contains("binding-driven", StringComparison.Ordinal))
+                registeredFilesSummary!.Contains("binding-driven", StringComparison.Ordinal))
                 template = Phase4PromptTemplate;
             else if (effectiveTools.ContainsKey("generate_confirmation_letters"))
                 template = Phase3PromptTemplate;
@@ -119,13 +174,16 @@ public sealed class AgentRunner(
                 template = Phase2PromptTemplate;
 
             systemPromptText = template
-                .Replace("{{registeredFilesSummary}}", registeredFilesSummary)
+                .Replace("{{registeredFilesSummary}}", registeredFilesSummary ?? "(no registered files)")
                 .Replace("{{materialityThreshold}}", materialityThreshold ?? "unconfigured")
                 .Replace("{{auditFirmName}}", auditFirmName ?? "unconfigured — ask the user before generating")
                 .Replace("{{confirmationDeadline}}", confirmationDeadline ?? "unconfigured — ask the user before generating")
                 .Replace("{{letterDate}}", letterDate ?? "today's date")
                 .Replace("{{balanceAsOfDate}}", balanceAsOfDate ?? "unconfigured — ask the user before generating")
-                .Replace("{{confirmationReplyEmail}}", confirmationReplyEmail ?? "unconfigured — ask the user before generating");
+                .Replace("{{confirmationReplyEmail}}", confirmationReplyEmail ?? "unconfigured — ask the user before generating")
+                // Phase 5 placeholders (no-op on v2–v5 templates that lack them; hashed into the prompt hash).
+                .Replace("{{modeGuidance}}", mode == RunMode.Chat ? ChatModeGuidance : AgentModeGuidance)
+                .Replace("{{enabledSkillInstructions}}", enabledSkillInstructions ?? "(no skills enabled)");
             systemPromptHash = ComputeHash(systemPromptText);
         }
         else
@@ -150,7 +208,10 @@ public sealed class AgentRunner(
 
         // answer_question (terminal, D57) is exposed only on the RAG path; it is intercepted below
         // like emit_proposals, never dispatched as a normal tool.
-        var toolDefs = effectiveTools.Values.Select(t => t.Definition).Append(EmitProposalsDefinition).ToList();
+        // Phase 5 (D62): generate_confirmation_letters is already absent from effectiveTools in chat mode;
+        // emit_proposals (a synthetic def) is appended only in agent mode.
+        var toolDefs = effectiveTools.Values.Select(t => t.Definition).ToList();
+        if (!writeToolsWithheld) toolDefs.Add(EmitProposalsDefinition);
         if (ragActive) toolDefs.Add(AnswerQuestionTool.Definition);
 
         for (var iteration = 0; iteration < _options.MaxIterations; iteration++)
@@ -198,7 +259,9 @@ public sealed class AgentRunner(
                         $"Repeated call to {call.ToolName} detected.", totalUsage, trace, systemPromptHash);
                 }
 
-                if (call.ToolName.Equals("emit_proposals", StringComparison.OrdinalIgnoreCase))
+                // Phase 5 (D62): the write-tool intercepts are gated on agent mode. In chat mode the tool
+                // was never offered, so a model attempt to call it falls through to unknown-tool handling.
+                if (!writeToolsWithheld && call.ToolName.Equals("emit_proposals", StringComparison.OrdinalIgnoreCase))
                 {
                     // R4 re-prompt logic
                     var (proposals, errors) = proposalValidator.Validate(
@@ -257,7 +320,7 @@ public sealed class AgentRunner(
                 // Phase 3: generate_confirmation_letters is a terminal tool (D37).
                 // Execute it through the normal tool dispatch; then inspect the result to
                 // distinguish validation errors (→ R4 re-prompt) from success (→ DocumentsGenerated).
-                if (call.ToolName.Equals("generate_confirmation_letters", StringComparison.OrdinalIgnoreCase))
+                if (!writeToolsWithheld && call.ToolName.Equals("generate_confirmation_letters", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!effectiveTools.TryGetValue(call.ToolName, out var genHandler))
                     {

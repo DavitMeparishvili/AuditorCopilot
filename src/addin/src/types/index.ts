@@ -112,6 +112,32 @@ export interface HealthResponse {
   version: string;
 }
 
+// ── Phase 5 (§4.11) ──────────────────────────────────────────────────────────
+
+export type RunMode = 'agent' | 'chat';
+
+/** A selectable model preset (GET /api/models) — never carries keys/endpoints. */
+export interface ModelPreset {
+  id: string;
+  displayName: string;
+  provider: string;
+  modelId: string;
+}
+
+/** Skill metadata (GET /api/skills) — progressive disclosure, no instructions. */
+export interface SkillMeta {
+  id: string;
+  name: string;
+  description: string;
+  scope: string; // "global" | "engagement"
+}
+
+/** Per-provider key-configured status (GET /api/settings/llm-key-status) — boolean only. */
+export interface KeyStatus {
+  provider: string;
+  configured: boolean;
+}
+
 // ── Phase 3.5: template bindings ──────────────────────────────────────────────
 
 export type BindingSource = 'unbound' | 'column' | 'const' | 'today' | 'ask';

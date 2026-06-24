@@ -8,7 +8,12 @@ public sealed class SearchDocumentsToolTests
 {
     readonly FakeEmbedder _emb = new();
 
-    async Task<SearchDocumentsTool> ToolWith(params (string Tier, string Id, string Text)[] parents)
+    async Task<SearchDocumentsTool> ToolWith(params (string Tier, string Id, string Text)[] parents) =>
+        await ToolWith(null, parents);
+
+    async Task<SearchDocumentsTool> ToolWith(
+        AuditorCopilot.Core.Security.IPiiMasker? masker,
+        params (string Tier, string Id, string Text)[] parents)
     {
         var byTier = parents.GroupBy(p => p.Tier);
         var idxs = new List<IDocumentIndex>();
@@ -29,7 +34,7 @@ public sealed class SearchDocumentsToolTests
             idxs.Add(idx);
         }
         var retriever = new HybridRetriever(_emb, idxs, Options.Create(new RagOptions()));
-        return new SearchDocumentsTool(retriever, new SuspiciousContentDetector());
+        return new SearchDocumentsTool(retriever, new SuspiciousContentDetector(), masker);
     }
 
     static JsonElement Run(SearchDocumentsTool tool, object args) =>
@@ -76,5 +81,37 @@ public sealed class SearchDocumentsToolTests
         var tool = await ToolWith(("engagement", "c1", "x"));
         var res = Run(tool, new { tier = "any" });
         Assert.True(res.TryGetProperty("error", out _));
+    }
+
+    // ── Phase 5 (D68): PII masking at the egress seam ──
+
+    sealed class FakeMasker : AuditorCopilot.Core.Security.IPiiMasker
+    {
+        public string Mask(string text) => text.Replace("jane.doe@example.com", "[EMAIL]");
+    }
+
+    [Fact]
+    public async Task PiiMasking_MasksEgressText_ButLeavesCitationSnippetUnmasked()
+    {
+        const string body = "terminate the lease; contact jane.doe@example.com for details";
+        var tool = await ToolWith(new FakeMasker(), ("engagement", "c1", body));
+        var res = Run(tool, new { question = "terminate lease" });
+        var chunk = res.GetProperty("chunks").EnumerateArray().First();
+
+        // What egresses to the model is masked …
+        Assert.Contains("[EMAIL]", chunk.GetProperty("text").GetString());
+        Assert.DoesNotContain("jane.doe@example.com", chunk.GetProperty("text").GetString());
+        // … but the on-screen citation snippet stays unmasked (the auditor must see the real source).
+        Assert.Contains("jane.doe@example.com", chunk.GetProperty("snippet").GetString());
+    }
+
+    [Fact]
+    public async Task NoMasker_IdenticalToPhase4()
+    {
+        const string body = "terminate the lease; contact jane.doe@example.com for details";
+        var tool = await ToolWith(("engagement", "c1", body)); // default = NoOp
+        var res = Run(tool, new { question = "terminate lease" });
+        var chunk = res.GetProperty("chunks").EnumerateArray().First();
+        Assert.Contains("jane.doe@example.com", chunk.GetProperty("text").GetString());
     }
 }

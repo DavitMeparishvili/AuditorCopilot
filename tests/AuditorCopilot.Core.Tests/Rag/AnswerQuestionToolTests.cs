@@ -92,7 +92,7 @@ public sealed class AnswerQuestionToolTests
         [new ColumnInfo("amount", "Amount", "D", "DECIMAL(28,2)", 0)], 1, "A1:D2", "Recon", "WP.xlsx");
 
     static AgentRunner Runner(ILlmGateway gateway) => new(
-        gateway, [], new ProposalValidator(NullLogger<ProposalValidator>.Instance),
+        new StubGatewayResolver(gateway), [], new ProposalValidator(NullLogger<ProposalValidator>.Instance),
         Options.Create(new AgentOptions()), NullLogger<AgentRunner>.Instance);
 
     async Task<SearchDocumentsTool> SearchToolAsync()

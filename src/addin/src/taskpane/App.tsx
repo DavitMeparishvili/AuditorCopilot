@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { getBootstrap, getHealth, listFiles } from '../api/client';
+import { getBootstrap, getHealth, getModels, getSkills, listFiles } from '../api/client';
 import { connectSignalR } from '../api/signalr';
 import { useStore } from '../store/useStore';
 import { StatusBar } from './StatusBar';
@@ -9,6 +9,9 @@ import { AnswerCard } from './AnswerCard';
 import { ErrorBanner } from './ErrorBanner';
 import { SourceDocumentList } from './SourceDocumentList';
 import { TieOutCard } from './TieOutCard';
+import { OfflineBanner } from './OfflineBanner';
+import { SkillList } from './SkillList';
+import { KeySettings } from './KeySettings';
 
 const styles: Record<string, React.CSSProperties> = {
   root: { display: 'flex', flexDirection: 'column', height: '100vh', overflow: 'hidden' },
@@ -43,6 +46,9 @@ export default function App() {
     setTieOut,
     setAnswer,
     setIndexStatus,
+    setPresets,
+    setSkills,
+    setQueuePosition,
     sourceFiles,
     lastError,
   } = useStore();
@@ -72,6 +78,10 @@ export default function App() {
 
     // Load registered source files (Phase 2)
     listFiles().then(setSourceFiles).catch(() => { /* backend may be down; health poll surfaces it */ });
+
+    // Phase 5: load model presets + skills (SkillList/KeySettings also self-load their data).
+    getModels().then((m) => setPresets(m.presets, m.defaultPresetId)).catch(() => { /* surfaced by health */ });
+    getSkills().then(setSkills).catch(() => { /* surfaced by health */ });
 
     // Connect SignalR
     connectSignalR({
@@ -112,6 +122,9 @@ export default function App() {
         setAnswer(answer);
         addMessage({ type: 'status', text: `Cited answer ready (${answer.citations.length} source(s)).` });
       },
+      // Phase 5: proactive AI-dot + run-lock queue position.
+      onLlmStatus: (online) => setLlmOnline(online),
+      onQueueStatus: (_runId, position) => setQueuePosition(position > 0 ? position : null),
     }).catch(() => {
       setBackendReachable(false);
     });
@@ -137,7 +150,10 @@ export default function App() {
   return (
     <div style={styles.root}>
       <StatusBar />
+      <OfflineBanner />
       <SourceDocumentList />
+      <SkillList />
+      <KeySettings />
       <div style={styles.body}>
         {lastError && (
           <ErrorBanner
