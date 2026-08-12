@@ -1,0 +1,35 @@
+{
+  "name": "auditorcopilot-hub",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Phase 6: the standalone Electron hub — a three-pane agentic workspace over the same backend the add-in uses. Reuses @auditorcopilot/shared unchanged (D71). Packaging is Phase 7.",
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build:main": "tsc -p tsconfig.main.json && esbuild main/preload.ts --bundle --platform=node --format=cjs --external:electron --sourcemap --outfile=dist/main/preload.js",
+    "build:renderer": "vite build",
+    "build": "npm run build:main && npm run build:renderer",
+    "start": "electron .",
+    "dev": "npm run build && npm run start",
+    "typecheck": "tsc --noEmit",
+    "test": "node ../addin/node_modules/jest/bin/jest.js --config jest.config.js --runInBand",
+    "test:e2e": "node ../../tests/hub/playwright-live.cjs"
+  },
+  "dependencies": {
+    "@auditorcopilot/shared": "file:../shared",
+    "@microsoft/signalr": "^8.0.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zustand": "^4.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.1",
+    "electron": "^31.0.0",
+    "esbuild": "^0.21.5",
+    "playwright-core": "^1.61.1",
+    "typescript": "^5.5.3",
+    "vite": "^5.3.4"
+  }
+}

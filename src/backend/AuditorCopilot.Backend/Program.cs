@@ -23,8 +23,13 @@ using AuditorCopilot.Infrastructure.Security;
 using AuditorCopilot.Infrastructure.Skills;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Options;
+using System.Security.Cryptography.X509Certificates;
 
 const int Port = 47810;
+var useInsecureLocalHttp = string.Equals(
+    Environment.GetEnvironmentVariable("AUDITORCOPILOT_ALLOW_INSECURE_HTTP"),
+    "1", StringComparison.Ordinal);
+var backendScheme = useInsecureLocalHttp ? "http" : "https";
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -35,10 +40,19 @@ builder.WebHost.ConfigureKestrel((ctx, k) =>
 {
     k.ListenLocalhost(Port, o =>
     {
+        if (useInsecureLocalHttp)
+            return;
+
         var certPath = Environment.GetEnvironmentVariable("AUDITORCOPILOT_CERT_PATH");
         var certPass = Environment.GetEnvironmentVariable("AUDITORCOPILOT_CERT_PASSWORD") ?? "";
         if (!string.IsNullOrEmpty(certPath) && File.Exists(certPath))
-            o.UseHttps(certPath, certPass);
+        {
+            // Do not persist the imported private key into the user's profile. This supports locked-down
+            // desktops and keeps the installer-created key material confined to its PFX file.
+            var cert = X509CertificateLoader.LoadPkcs12FromFile(
+                certPath, certPass, X509KeyStorageFlags.EphemeralKeySet);
+            o.UseHttps(cert);
+        }
         else
             o.UseHttps();
     });
@@ -78,6 +92,10 @@ builder.Services.AddOptions<AgentOptions>().Bind(builder.Configuration.GetSectio
 builder.Services.AddOptions<EngagementOptions>()
     .Bind(builder.Configuration.GetSection("Engagement"))
     .Validate(o => !string.IsNullOrWhiteSpace(o.RootPath), "Engagement:RootPath is required")
+    .ValidateOnStart();
+// Phase 6 (§4.11): registered-engagements list location. Empty → %LOCALAPPDATA% default (resolved below).
+builder.Services.AddOptions<EngagementsOptions>()
+    .Bind(builder.Configuration.GetSection("Engagements"))
     .ValidateOnStart();
 
 // Phase 2 configuration (§4.11). Validation-on-start: a bad value is fatal with a named key.
@@ -242,7 +260,7 @@ else
     builder.Services.AddSingleton<IPiiMasker, NoOpPiiMasker>();
 
 // Skill registry (D63): scans the firm-global dir + the engagement's skills/ dir, watches for changes.
-builder.Services.AddSingleton<ISkillRegistry>(sp =>
+builder.Services.AddSingleton<SkillRegistry>(sp =>
 {
     var skillOpts = sp.GetRequiredService<IOptions<SkillsOptions>>().Value;
     var engRoot = sp.GetRequiredService<IOptions<EngagementOptions>>().Value.RootPath;
@@ -250,6 +268,29 @@ builder.Services.AddSingleton<ISkillRegistry>(sp =>
     return new SkillRegistry(skillOpts.GlobalDir, engagementSkills, skillOpts.WatchDebounceMs,
         sp.GetRequiredService<ILogger<SkillRegistry>>());
 });
+builder.Services.AddSingleton<ISkillRegistry>(sp => sp.GetRequiredService<SkillRegistry>());
+
+// Phase 6 (§4.6, D7A): runtime active-engagement switch. The skill registry + RAG index path are the
+// engagement-scoped resources re-pointed on switch; ActiveEngagementService owns the registry + state.
+builder.Services.AddSingleton<AuditorCopilot.Core.Engagements.IEngagementScopedResource>(
+    sp => sp.GetRequiredService<SkillRegistry>());
+builder.Services.AddSingleton<AuditorCopilot.Core.Engagements.IEngagementScopedResource, RagIndexRepointer>();
+builder.Services.AddSingleton<ActiveEngagementService>(sp =>
+{
+    var engRoot = sp.GetRequiredService<IOptions<EngagementOptions>>().Value.RootPath;
+    var regOpts = sp.GetRequiredService<IOptions<EngagementsOptions>>().Value;
+    var registryPath = string.IsNullOrWhiteSpace(regOpts.RegistryPath)
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AuditorCopilot", "engagements.json")
+        : Environment.ExpandEnvironmentVariables(regOpts.RegistryPath);
+    return new ActiveEngagementService(
+        engRoot, registryPath,
+        sp.GetServices<AuditorCopilot.Core.Engagements.IEngagementScopedResource>(),
+        sp.GetRequiredService<RunLockService>(),
+        sp.GetRequiredService<ILogger<ActiveEngagementService>>());
+});
+builder.Services.AddSingleton<AuditorCopilot.Core.Engagements.IActiveEngagement>(
+    sp => sp.GetRequiredService<ActiveEngagementService>());
 
 // Proactive offline health probe (D6A): singleton + hosted so the controller can read the latest state.
 builder.Services.AddSingleton<LlmHealthService>();
@@ -288,6 +329,15 @@ app.Services.GetRequiredService<MigrationRunner>().Apply();
         _ = hubCtx.Clients.All.SendAsync(SessionHubEvents.QueueStatus, new { runId = rid, position = pos });
 }
 
+// Phase 6 (§4.6, D7A): broadcast engagementChanged so both surfaces refresh files/skills on a switch.
+// Constructing the service here also performs the initial registry load + seed at startup.
+{
+    var active = app.Services.GetRequiredService<ActiveEngagementService>();
+    var hubCtx = app.Services.GetRequiredService<IHubContext<SessionHub>>();
+    active.Changed += root =>
+        _ = hubCtx.Clients.All.SendAsync(SessionHubEvents.EngagementChanged, new { rootPath = root });
+}
+
 // Middleware pipeline
 app.UseMiddleware<SecurityMiddleware>();
 app.UseStaticFiles(); // serves addin build output from wwwroot
@@ -305,7 +355,7 @@ app.MapGet("/taskpane.html", async (HttpContext ctx, SessionTokenService ts) =>
         return;
     }
     var html = await File.ReadAllTextAsync(htmlPath);
-    var script = $"<script>window.__AC_BOOTSTRAP__={{token:\"{ts.Token}\",apiBase:\"https://localhost:{Port}\"}};</script>";
+    var script = $"<script>window.__AC_BOOTSTRAP__={{token:\"{ts.Token}\",apiBase:\"{backendScheme}://localhost:{Port}\"}};</script>";
     html = html.Replace("</head>", script + "</head>", StringComparison.OrdinalIgnoreCase);
     ctx.Response.ContentType = "text/html";
     await ctx.Response.WriteAsync(html);

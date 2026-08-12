@@ -1,0 +1,13 @@
+# Phase 6: PRESENT BUT UNUSED. Packaging, code-signing, notarization, auto-update and the bundled
+# backend binary are Phase 7 (§1.3, §10). Phase 6 runs the hub from a dev build (`electron .` / dev
+# server). This stub records the intended shape so Phase 7 only fills it in — it is not invoked here.
+appId: com.auditorcopilot.hub
+productName: AuditorCopilot
+# Phase 7 fills: win (nsis .exe/.msi), mac (universal .dmg/.pkg), code signing (EV cert + notarization),
+# electron-updater feed, and the per-platform backend binary the hub spawns (Hub:BackendBinPath):
+#   win-x64 / osx-x64 / osx-arm64 (§9.4). The backend updates in the SAME installer (no separate updater).
+directories:
+  output: ../../deploy/hub-dist
+files:
+  - main/**
+  - renderer/**

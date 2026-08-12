@@ -14,10 +14,13 @@ secrets.json
 %LOCALAPPDATA%/AuditorCopilot/
 *.audit.db
 session.json
+.dev-run/
+.dev-user/
 
 # Node / addin
 node_modules/
 src/addin/dist/
+src/hub/dist/
 src/addin/.env
 
 # Deploy artifacts (binaries, zips — build outputs only; scripts stay)

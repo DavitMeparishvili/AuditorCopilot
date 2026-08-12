@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 <#
   build-package.ps1
-  Run this once per release from the repo root to produce deploy\dist\AuditorCopilot.zip.
+  Legacy development package for the backend + Excel add-in only.
+  This is not the Phase 7 signed product installer and does not package the Electron hub.
   Requirements: Node.js, npm, .NET 9 SDK.
 #>
 
@@ -9,7 +10,8 @@ $ErrorActionPreference = 'Stop'
 $Root  = Split-Path $PSScriptRoot -Parent
 $Dist  = Join-Path $PSScriptRoot 'dist'
 
-Write-Host "`n=== AuditorCopilot - build package ===" -ForegroundColor Cyan
+Write-Host "`n=== AuditorCopilot - legacy development package ===" -ForegroundColor Cyan
+Write-Warning "This package is unsigned, Windows-only, and excludes the Electron hub. Do not distribute it as a production release."
 
 # 1. Build the Excel add-in (outputs to wwwroot)
 Write-Host "`n[1/3] Building Excel add-in..." -ForegroundColor Yellow
@@ -41,4 +43,4 @@ if (Test-Path $Zip) { Remove-Item $Zip -Force }
 Compress-Archive -Path "$Dist\*" -DestinationPath $Zip
 
 Write-Host "`nDone.  Package: $Zip" -ForegroundColor Green
-Write-Host "Share this zip with your IT admin. They sideload manifest.xml via M365 Admin Center."
+Write-Host "Development artifact only. Phase 7 must replace this with the signed cross-platform installer."

@@ -61,16 +61,10 @@ Export-PfxCertificate -Cert $Cert -FilePath $CertFile -Password $SecurePass | Ou
 [System.Environment]::SetEnvironmentVariable('AUDITORCOPILOT_CERT_PASSWORD', $CertPass, 'User')
 Write-OK "Certificate created and trusted"
 
-# ── 3. Prompt for API key ──────────────────────────────────────────────────
+# ── 3. API key custody ──────────────────────────────────────────────────────
 Write-Step 3 "API key setup..."
-$ExistingKey = [System.Environment]::GetEnvironmentVariable('AUDITORCOPILOT_GEMINI_APIKEY', 'User')
-if ($ExistingKey) {
-    Write-OK "API key already set — skipping"
-} else {
-    $ApiKey = Read-Host "  Enter your Gemini API key (from Google AI Studio)"
-    [System.Environment]::SetEnvironmentVariable('AUDITORCOPILOT_GEMINI_APIKEY', $ApiKey.Trim(), 'User')
-    Write-OK "API key saved"
-}
+Write-Host "    API keys are configured after launch in Key Settings and stored in DPAPI." -ForegroundColor Yellow
+Write-Host "    This installer intentionally does not persist API keys in environment variables." -ForegroundColor Yellow
 
 # ── 4. Set engagement (data) folder ───────────────────────────────────────
 Write-Step 4 "Setting engagement folder..."

@@ -1204,6 +1204,8 @@ Eight phases, strictly ordered: each builds on the previous. **Sizing** is relat
 
 **Definition of done:** the hub opens as the three-pane workspace (§6.2.1) in the locked aesthetic; index files in the hub → open Excel → the add-in sees them immediately, same agent context; a run started in the hub blocks a run in the add-in; close the hub → backend keeps running → add-in still works.
 
+> **Status (updated 2026-08-12): implementation complete; release sign-off pending.** Executable spec `specs/PHASE_6_STANDALONE_HUB.md`; in-task decisions `docs/ADR-006-phase6-hub.md`; E2E checklist `specs/PHASE_6_E2E_RESULTS.md`. Shared library extracted to `src/shared`; Electron hub implemented with attach-or-spawn, hardened renderer, responsive three-pane layout, command palette, and engagement switching. Hub approval is intentionally Excel-only so the audit chain never records an unwritten value. Remaining: current-source CI validation, manual two-surface E2E on Windows/Mac, live-provider rehearsal (T-691/692/693), close-out (T-694), and Phase 7 packaging.
+
 ---
 
 ### Phase 7 — Packaging & distribution (size: M)

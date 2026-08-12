@@ -8,8 +8,18 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["office-js"]
+    "types": ["office-js"],
+    "baseUrl": ".",
+    "paths": {
+      "@auditorcopilot/shared": ["../shared/index.ts"],
+      "@auditorcopilot/shared/*": ["../shared/*"],
+      "react": ["node_modules/@types/react"],
+      "react/jsx-runtime": ["node_modules/@types/react/jsx-runtime"],
+      "react-dom": ["node_modules/@types/react-dom"],
+      "zustand": ["node_modules/zustand"],
+      "@microsoft/signalr": ["node_modules/@microsoft/signalr"]
+    }
   },
-  "include": ["src"],
+  "include": ["src", "../shared"],
   "exclude": ["node_modules", "dist", "src/__tests__"]
 }

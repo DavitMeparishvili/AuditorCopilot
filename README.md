@@ -4,9 +4,16 @@ AI-powered audit assistant — **Propose → Diff → Commit** with hash-chained
 
 > Full vision, architecture, and implementation plan: **[Auditor Copilot — Technical Design](./TECHNICAL_DESIGN.md)**
 
-Phase 1: Excel task pane, single `update_cell` action, DuckDB math engine, Anthropic LLM.
+Current development state: Phases 1–5 are implemented in the Excel task pane; Phase 6 adds the
+Electron hub and shared UI package. Phase 6 still requires live Windows/Mac two-surface sign-off, and
+Phase 7 signed packaging has not started.
 
 ---
+
+## Windows startup
+
+Ready-made backend and Electron hub commands are documented in
+[`docs/DEVELOPMENT_STARTUP.md`](./docs/DEVELOPMENT_STARTUP.md).
 
 ## Requirements
 
@@ -35,6 +42,9 @@ dotnet user-secrets set "Engagement:RootPath" "C:/path/to/your/engagement/data" 
 
 # 4. Install addin dependencies
 cd src/addin && npm install && cd ../..
+
+# 5. Install hub dependencies
+cd src/hub && npm install && cd ../..
 ```
 
 ---
@@ -229,6 +239,7 @@ Phase 4 config keys (defaults): `Rag:ChunkSize` `256`, `Rag:ChunkOverlap` `32`, 
 # Run all tests
 dotnet test AuditorCopilot.sln
 cd src/addin && npm test -- --watchAll=false
+cd ../hub && npm run typecheck && npm run build && npm test
 
 # Watch-build the add-in (hot rebuild to wwwroot on save)
 cd src/addin && npx vite build --watch
@@ -249,10 +260,13 @@ AuditorCopilot/
       AuditorCopilot.Infrastructure/ # DuckDB, SQLite audit log, Anthropic gateway
       AuditorCopilot.Backend/      # ASP.NET host: API, SignalR, auth, static assets
     addin/                         # React + TypeScript task pane
+    shared/                        # Surface-neutral UI, API, SignalR, and state package
+    hub/                           # Electron three-pane desktop surface
   tests/
     AuditorCopilot.Core.Tests/
     AuditorCopilot.Infrastructure.Tests/
     AuditorCopilot.Backend.Tests/
+    hub/                           # Electron/shared Jest and live Playwright smoke tests
     fixtures/golden/               # ledger.csv, bank.csv, expected_variances.json, demo.xlsx
   tools/
     make-golden-workbook/          # Generates demo.xlsx from fixtures
@@ -261,6 +275,10 @@ AuditorCopilot/
     PHASE_1_E2E_RESULTS.md         # E2E checklist
   docs/
     ADR-001-sql-guard-parser.md
+    ADR-002-phase2-reconciliation.md
+    ADR-004-phase4-rag.md          # ADR-003 was never issued
+    ADR-005-phase5-cross-cutting.md
+    ADR-006-phase6-hub.md
 ```
 
 ---

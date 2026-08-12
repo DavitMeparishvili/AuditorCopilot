@@ -30,13 +30,36 @@ jobs:
       - name: Test (dotnet) — golden-drift gate
         run: dotnet test AuditorCopilot.sln --configuration Release --no-build --logger "console;verbosity=normal"
 
-      # Add-in tests only run once the scaffold exists (T-151).
-      - name: Test (npm / addin)
+      - name: Install add-in dependencies
         if: hashFiles('src/addin/package.json') != ''
         run: |
           cd src/addin
           npm ci
+
+      - name: Build add-in
+        if: hashFiles('src/addin/package.json') != ''
+        run: cd src/addin && npm run build
+
+      - name: Test add-in
+        if: hashFiles('src/addin/package.json') != ''
+        run: |
+          cd src/addin
           npm test -- --watchAll=false
+
+      - name: Install hub dependencies
+        if: hashFiles('src/hub/package.json') != ''
+        run: cd src/hub && npm ci
+
+      - name: Build and type-check hub
+        if: hashFiles('src/hub/package.json') != ''
+        run: |
+          cd src/hub
+          npm run typecheck
+          npm run build
+
+      - name: Test hub
+        if: hashFiles('src/hub/package.json') != ''
+        run: cd src/hub && npm test
 
   # Manual-only job: runs one live Anthropic call to prove end-to-end integration.
   # Trigger via: gh workflow run ci.yml  (or the GitHub Actions "Run workflow" button).

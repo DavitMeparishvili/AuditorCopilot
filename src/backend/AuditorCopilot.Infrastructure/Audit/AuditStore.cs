@@ -7,6 +7,13 @@ using Microsoft.Extensions.Options;
 
 namespace AuditorCopilot.Infrastructure.Audit;
 
+/// <summary>Phase 6 (§4.5): a read-only audit row for the hub's chronological viewer. Phase 5 fields are
+/// nullable so the viewer tolerates pre-Phase-5 rows.</summary>
+public sealed record AuditLogRow(
+    long Seq, string TsUtc, string RunId, string EntryType,
+    string? ProposalId, string? Action, string? Status, string? OldValue, string? NewValue,
+    string? ModelUsed, string? SkillIds, string? SkillHash, string? RunMode);
+
 public sealed class AuditStore : IDisposable
 {
     readonly SqliteConnection _conn;
@@ -264,6 +271,49 @@ public sealed class AuditStore : IDisposable
         PrevHash = r.GetString(r.GetOrdinal("prev_hash")),
         Hash = r.GetString(r.GetOrdinal("hash")),
     };
+
+    /// <summary>
+    /// Phase 6 (§4.5): a read-only chronological projection for the hub's audit-log viewer. Newest-first,
+    /// capped. Carries the Phase 5 fields (<c>model_used</c>/<c>skill_ids</c>/<c>skill_hash</c>/
+    /// <c>run_mode</c>) which may be null on pre-Phase-5 rows — the viewer tolerates their absence. This is
+    /// a projection of the existing chain; it does not alter the schema or the hash.
+    /// </summary>
+    public IReadOnlyList<AuditLogRow> ReadRecent(int limit)
+    {
+        lock (_lock)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "SELECT * FROM audit_log ORDER BY seq DESC LIMIT @lim";
+            cmd.Parameters.AddWithValue("@lim", Math.Clamp(limit, 1, 1000));
+            using var r = cmd.ExecuteReader();
+            var list = new List<AuditLogRow>();
+            while (r.Read())
+            {
+                list.Add(new AuditLogRow(
+                    r.GetInt64(r.GetOrdinal("seq")),
+                    NullStr(r, "ts_utc") ?? "",
+                    NullStr(r, "run_id") ?? "",
+                    NullStr(r, "entry_type") ?? "",
+                    NullStr(r, "proposal_id"),
+                    NullStr(r, "action"),
+                    NullStr(r, "status"),
+                    NullStr(r, "old_value"),
+                    NullStr(r, "new_value"),
+                    NullStr(r, "model_used"),
+                    NullStr(r, "skill_ids"),
+                    NullStr(r, "skill_hash"),
+                    NullStr(r, "run_mode")));
+            }
+            return list;
+        }
+    }
+
+    static string? NullStr(SqliteDataReader r, string col)
+    {
+        if (!HasColumn(r, col)) return null;
+        var i = r.GetOrdinal(col);
+        return r.IsDBNull(i) ? null : r.GetString(i);
+    }
 
     static bool HasColumn(SqliteDataReader r, string name)
     {

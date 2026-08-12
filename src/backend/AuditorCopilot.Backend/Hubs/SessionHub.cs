@@ -32,4 +32,7 @@ public static class SessionHubEvents
     // Phase 5 (§4.10)
     public const string LlmStatus = "llmStatus";     // { online } on a probe transition (D6A)
     public const string QueueStatus = "queueStatus"; // { runId, position } on enqueue/drain (D69)
+
+    // Phase 6 (§4.6) — runtime active-engagement switch (D7A). Both surfaces refresh files/skills.
+    public const string EngagementChanged = "engagementChanged"; // { rootPath }
 }

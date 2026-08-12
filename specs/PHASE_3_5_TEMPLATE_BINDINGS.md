@@ -9,7 +9,7 @@
 
 **Parent design:** `../TECHNICAL_DESIGN.md` — §3.4, §4 (document generation), §6.10–§6.12, §8.1
 **Predecessor spec:** `PHASE_3_CONFIRMATION_LETTERS.md` — all Phase 3 DoD items green
-**Status:** Draft for review (no code yet)
+**Status:** Implemented and Windows E2E signed off; task checkboxes below are historical planning records
 **Date:** 2026-06-21
 
 ---

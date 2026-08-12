@@ -144,4 +144,41 @@ public sealed class SecurityMiddlewareTests
         await InvokeAsync(ctx);
         Assert.False(ctx.Response.Headers.ContainsKey("Access-Control-Allow-Origin"));
     }
+
+    [Fact]
+    public async Task OpaqueElectronOrigin_WithValidToken_PassesWithNarrowCorsHeader()
+    {
+        int nextCalled = 0;
+        var middleware = new SecurityMiddleware(_ => { nextCalled++; return Task.CompletedTask; }, _tokenService);
+        var ctx = BuildContext(origin: "null", authHeader: $"Bearer {_tokenService.Token}");
+
+        await middleware.InvokeAsync(ctx);
+
+        Assert.Equal(1, nextCalled);
+        Assert.Equal("null", ctx.Response.Headers.AccessControlAllowOrigin);
+        Assert.False(ctx.Response.Headers.ContainsKey("Access-Control-Allow-Credentials"));
+    }
+
+    [Fact]
+    public async Task OpaqueElectronOrigin_Preflight_IsNarrowlyAllowedWithoutToken()
+    {
+        var ctx = BuildContext(origin: "null");
+        ctx.Request.Method = HttpMethods.Options;
+
+        Assert.Equal(204, await InvokeAsync(ctx));
+        Assert.Equal("null", ctx.Response.Headers.AccessControlAllowOrigin);
+        Assert.Contains("Authorization", ctx.Response.Headers.AccessControlAllowHeaders.ToString());
+    }
+
+    [Fact]
+    public async Task ElectronFileOrigin_WithSignalRToken_Passes()
+    {
+        int nextCalled = 0;
+        var middleware = new SecurityMiddleware(_ => { nextCalled++; return Task.CompletedTask; }, _tokenService);
+        var ctx = BuildContext(path: "/hubs/session", origin: "file://", queryToken: _tokenService.Token);
+
+        await middleware.InvokeAsync(ctx);
+
+        Assert.Equal(1, nextCalled);
+    }
 }

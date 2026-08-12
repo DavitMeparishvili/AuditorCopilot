@@ -47,6 +47,30 @@ public sealed class AuditController(
     ILogger<AuditController> logger,
     ILogger<ExecuteLedgerQueryTool> toolLogger) : ControllerBase
 {
+    // Phase 6 (§4.5): read-only chronological audit projection for the hub's audit-log viewer. Carries
+    // the Phase 5 fields (model_used/skill_ids/skill_hash/run_mode), nullable on old rows. No schema change.
+    [HttpGet("log")]
+    public IActionResult Log([FromQuery] int limit = 200)
+    {
+        var rows = auditStore.ReadRecent(limit).Select(r => new
+        {
+            seq = r.Seq,
+            ts_utc = r.TsUtc,
+            run_id = r.RunId,
+            entry_type = r.EntryType,
+            proposal_id = r.ProposalId,
+            action = r.Action,
+            status = r.Status,
+            old_value = r.OldValue,
+            new_value = r.NewValue,
+            model_used = r.ModelUsed,
+            skill_ids = r.SkillIds,
+            skill_hash = r.SkillHash,
+            run_mode = r.RunMode,
+        });
+        return Ok(new { entries = rows, chainVerified = auditStore.VerifyChain() });
+    }
+
     [HttpPost("chat")]
     public async Task<IActionResult> Chat([FromBody] ChatRequest req)
     {

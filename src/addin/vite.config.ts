@@ -4,11 +4,20 @@ import path from 'path';
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    preserveSymlinks: true,
+    alias: {
+      // Phase 6 (D71): consume the sibling shared source package unchanged. React/zustand/signalr
+      // still resolve from the add-in's node_modules (vite's root), deduped below.
+      '@auditorcopilot/shared': path.resolve(process.cwd(), '../shared'),
+    },
+    dedupe: ['react', 'react-dom', 'zustand', '@microsoft/signalr'],
+  },
   build: {
-    outDir: path.resolve(__dirname, '../backend/AuditorCopilot.Backend/wwwroot'),
+    outDir: path.resolve(process.cwd(), '../backend/AuditorCopilot.Backend/wwwroot'),
     emptyOutDir: true,
     rollupOptions: {
-      input: path.resolve(__dirname, 'taskpane.html'),
+      input: path.resolve(process.cwd(), 'taskpane.html'),
     },
   },
   server: {

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AuditorCopilot.Core.Engagements;
 using AuditorCopilot.Core.Skills;
 using Microsoft.Extensions.Logging;
 
@@ -9,16 +10,19 @@ namespace AuditorCopilot.Infrastructure.Skills;
 /// debounced <see cref="FileSystemWatcher"/> (D63/D64, §4.3). Parse failures are logged + skipped and
 /// never crash the watcher. <c>Id</c> is the folder name (kebab-cased) namespaced by scope
 /// (<c>global:lease-workpaper</c>).
+/// <para>Phase 6 (§4.6, D7A): implements <see cref="IEngagementScopedResource"/> so a runtime
+/// engagement switch re-points the per-engagement scan dir (the <b>global</b> dir is never touched).</para>
 /// </summary>
-public sealed class SkillRegistry : ISkillRegistry, IDisposable
+public sealed class SkillRegistry : ISkillRegistry, IEngagementScopedResource, IDisposable
 {
     readonly string? _globalDir;
-    readonly string? _engagementDir;
+    string? _engagementDir;
     readonly int _debounceMs;
     readonly ILogger _logger;
 
     readonly ConcurrentDictionary<string, Skill> _skills = new(StringComparer.OrdinalIgnoreCase);
     readonly List<FileSystemWatcher> _watchers = new();
+    FileSystemWatcher? _engagementWatcher;
     readonly object _scanLock = new();   // guards _skills mutation during Rescan
     readonly object _timerLock = new();  // guards _debounceTimer + _rescanPending only
     Timer? _debounceTimer;
@@ -33,7 +37,35 @@ public sealed class SkillRegistry : ISkillRegistry, IDisposable
 
         Rescan();
         StartWatching(_globalDir, SkillScope.Global);
-        StartWatching(_engagementDir, SkillScope.Engagement);
+        _engagementWatcher = StartWatching(_engagementDir, SkillScope.Engagement);
+    }
+
+    /// <summary>The per-engagement skills dir currently scanned (diagnostics/tests).</summary>
+    public string? EngagementDir => _engagementDir;
+
+    /// <summary>
+    /// Phase 6 (§4.6): re-point the per-engagement scan at <c>{engagementRoot}/skills</c>. Stops the old
+    /// engagement watcher, swaps the dir, rescans (so the new engagement's skills are live immediately),
+    /// and starts watching the new dir. The global dir + its watcher are untouched. No re-embed.
+    /// </summary>
+    public void Repoint(string engagementRoot)
+    {
+        var newDir = string.IsNullOrWhiteSpace(engagementRoot)
+            ? null
+            : Path.Combine(engagementRoot, "skills");
+        if (string.Equals(newDir, _engagementDir, StringComparison.OrdinalIgnoreCase)) return;
+
+        if (_engagementWatcher is { } old)
+        {
+            old.EnableRaisingEvents = false;
+            _watchers.Remove(old);
+            old.Dispose();
+            _engagementWatcher = null;
+        }
+
+        _engagementDir = newDir;
+        Rescan();
+        _engagementWatcher = StartWatching(_engagementDir, SkillScope.Engagement);
     }
 
     public IReadOnlyList<SkillMetadata> ListMetadata() =>
@@ -113,9 +145,9 @@ public sealed class SkillRegistry : ISkillRegistry, IDisposable
 
     // ── Watching (debounced) ────────────────────────────────────────────────────
 
-    void StartWatching(string? dir, SkillScope scope)
+    FileSystemWatcher? StartWatching(string? dir, SkillScope scope)
     {
-        if (dir is null || !Directory.Exists(dir)) return;
+        if (dir is null || !Directory.Exists(dir)) return null;
         try
         {
             var w = new FileSystemWatcher(dir)
@@ -130,10 +162,12 @@ public sealed class SkillRegistry : ISkillRegistry, IDisposable
             w.Deleted += OnChanged;
             w.Renamed += OnChanged;
             _watchers.Add(w);
+            return w;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Could not watch skill dir {Dir} (scope {Scope})", dir, scope);
+            return null;
         }
     }
 

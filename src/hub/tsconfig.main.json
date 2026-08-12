@@ -1,0 +1,17 @@
+{
+  "//": "Phase 6 dev-run: compile the Electron main process + preload (CommonJS) to dist/main. The",
+  "//2": "renderer is built separately by Vite (vite.config.ts). Electron loads dist/main/main.js.",
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "CommonJS",
+    "moduleResolution": "node",
+    "outDir": "dist/main",
+    "rootDir": "main",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "sourceMap": true,
+    "types": ["node"]
+  },
+  "include": ["main/**/*.ts"]
+}

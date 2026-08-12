@@ -17,11 +17,15 @@ public sealed class SessionTokenService
 
     public void WriteSessionFile(int port)
     {
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AuditorCopilot");
+        var configuredPath = Environment.GetEnvironmentVariable("AC_PORT_TOKEN_FILE");
+        var path = string.IsNullOrWhiteSpace(configuredPath)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AuditorCopilot", "session.json")
+            : Path.GetFullPath(Environment.ExpandEnvironmentVariables(configuredPath));
+        var dir = Path.GetDirectoryName(path)
+            ?? throw new InvalidOperationException("AC_PORT_TOKEN_FILE must include a directory");
         Directory.CreateDirectory(dir);
-        var path = Path.Combine(dir, "session.json");
         var json = JsonSerializer.Serialize(new
         {
             port,
